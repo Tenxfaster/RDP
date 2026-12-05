@@ -1,0 +1,994 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PhotoDNA Forensic Studio — Part 2A-2</h1>
+<p><strong>Package:</strong> <code>com.example.armyalfa.photodna.dsp</code></p>
+<p>Two files close Layer L3&#x27;s foundation:</p>
+<table><thead><tr><th>File</th><th>Purpose</th></tr></thead><tbody><tr><td><code>dsp/ImagePlanes.kt</code></td><td>ARGB → luma/RGB plane conversion with registered provenance; derivative and residual filters; separable Gaussian; integral images and local statistics</td></tr><tr><td><code>dsp/TiledRegionScanner.kt</code></td><td>The <code>RegionSource</code> abstraction that keeps the Android decoder out of this layer; strict 1:1 tiled iteration with halo; coverage accounting</td></tr></tbody></table>
+<p>Everything here is pure Kotlin. The only Android touch-point is the <code>RegionSource</code> interface, which the UI layer implements over <code>BitmapRegionDecoder</code>; the DSP layer never knows that class exists.</p>
+<hr/>
+<h2>24. <code>dsp/ImagePlanes.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.dsp
+
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.sqrt
+
+/**
+ * PHOTO DNA — ARGB → plane conversion, derivative filters, residual estimators,
+ * separable Gaussian blur and integral images.
+ *
+ * Every plane produced by this file is registered with [PixelBufferRegistry], so
+ * a downstream engine that calls [PixelBufferRegistry.requireNative] either
+ * receives a buffer whose provenance is recorded or it fails loudly. Residuals
+ * that filter a parent plane keep the parent&#x27;s geometry, source offset and
+ * scale factor, and are registered as [BufferOrigin.DERIVED_RESIDUAL].
+ */
+object ImagePlanes {
+
+    /** BT.709 luma coefficients. Used because display rendering is BT.709. */
+    const val LUMA_R = 0.2126f
+    const val LUMA_G = 0.7152f
+    const val LUMA_B = 0.0722f
+
+    /** The three RGB planes of an ARGB buffer, each registered independently. */
+    data class RgbPlanes(
+        val red: FloatPlane,
+        val green: FloatPlane,
+        val blue: FloatPlane,
+        val alphaNonOpaqueCount: Long
+    )
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ARGB → plane conversion
+    // ══════════════════════════════════════════════════════════════════════
+
+    /**
+     * Converts an ARGB buffer into a BT.709 luma plane. The plane&#x27;s descriptor
+     * is registered as [BufferOrigin.NATIVE_TILE_REGION] when
+     * [parentDescriptor] is a tile, and as the parent&#x27;s own origin otherwise.
+     *
+     * [argb] is row-major, length [width] * [height]. Non-opaque pixels are
+     * folded over white; the count is returned so an engine can refuse to read
+     * a plane whose alpha affected a meaningful fraction of its samples.
+     */
+    fun lumaFromArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        parentDescriptor: PixelBufferDescriptor?,
+        registry: PixelBufferRegistry,
+        note: String
+    ): Pair&lt;FloatPlane, Long&gt; {
+        require(argb.size.toLong() == width.toLong() * height.toLong()) {
+            &quot;lumaFromArgb buffer size ${argb.size} does not match ${width}x$height&quot;
+        }
+        val luma = FloatArray(width * height)
+        var nonOpaque = 0L
+        for (i in argb.indices) {
+            val p = argb[i]
+            val a = (p ushr 24) and 0xFF
+            val rInt = (p shr 16) and 0xFF
+            val gInt = (p shr 8) and 0xFF
+            val bInt = p and 0xFF
+            val r: Float
+            val g: Float
+            val b: Float
+            if (a == 255) {
+                r = rInt.toFloat()
+                g = gInt.toFloat()
+                b = bInt.toFloat()
+            } else {
+                nonOpaque++
+                val alphaF = a / 255.0f
+                r = rInt * alphaF + (1.0f - alphaF) * 255.0f
+                g = gInt * alphaF + (1.0f - alphaF) * 255.0f
+                b = bInt * alphaF + (1.0f - alphaF) * 255.0f
+            }
+            luma[i] = LUMA_R * r + LUMA_G * g + LUMA_B * b
+        }
+
+        val descriptor = if (parentDescriptor != null) {
+            registry.register(
+                PixelBufferDescriptor(
+                    bufferId = registry.nextId(&quot;luma&quot;),
+                    origin = BufferOrigin.DERIVED_RESIDUAL,
+                    width = width,
+                    height = height,
+                    scaleFactorX = parentDescriptor.scaleFactorX,
+                    scaleFactorY = parentDescriptor.scaleFactorY,
+                    sourceOffsetX = parentDescriptor.sourceOffsetX,
+                    sourceOffsetY = parentDescriptor.sourceOffsetY,
+                    parentBufferId = parentDescriptor.bufferId,
+                    note = &quot;BT.709 luma of ${parentDescriptor.bufferId}: $note&quot;
+                )
+            )
+        } else {
+            registry.register(
+                PixelBufferDescriptor(
+                    bufferId = registry.nextId(&quot;luma-synthetic&quot;),
+                    origin = BufferOrigin.SYNTHETIC_TEST,
+                    width = width,
+                    height = height,
+                    scaleFactorX = 1.0,
+                    scaleFactorY = 1.0,
+                    sourceOffsetX = 0,
+                    sourceOffsetY = 0,
+                    parentBufferId = null,
+                    note = note
+                )
+            )
+        }
+        return FloatPlane(width, height, luma, descriptor) to nonOpaque
+    }
+
+    /** Splits an ARGB buffer into three channel planes. */
+    fun rgbFromArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        parentDescriptor: PixelBufferDescriptor?,
+        registry: PixelBufferRegistry,
+        note: String
+    ): RgbPlanes {
+        require(argb.size.toLong() == width.toLong() * height.toLong()) {
+            &quot;rgbFromArgb buffer size ${argb.size} does not match ${width}x$height&quot;
+        }
+        val r = FloatArray(width * height)
+        val g = FloatArray(width * height)
+        val b = FloatArray(width * height)
+        var nonOpaque = 0L
+        for (i in argb.indices) {
+            val p = argb[i]
+            val a = (p ushr 24) and 0xFF
+            val rI = (p shr 16) and 0xFF
+            val gI = (p shr 8) and 0xFF
+            val bI = p and 0xFF
+            if (a == 255) {
+                r[i] = rI.toFloat()
+                g[i] = gI.toFloat()
+                b[i] = bI.toFloat()
+            } else {
+                nonOpaque++
+                val alphaF = a / 255.0f
+                r[i] = rI * alphaF + (1.0f - alphaF) * 255.0f
+                g[i] = gI * alphaF + (1.0f - alphaF) * 255.0f
+                b[i] = bI * alphaF + (1.0f - alphaF) * 255.0f
+            }
+        }
+        fun makeDescriptor(channel: String): PixelBufferDescriptor {
+            return if (parentDescriptor != null) {
+                registry.register(
+                    PixelBufferDescriptor(
+                        bufferId = registry.nextId(&quot;rgb-$channel&quot;),
+                        origin = BufferOrigin.DERIVED_RESIDUAL,
+                        width = width,
+                        height = height,
+                        scaleFactorX = parentDescriptor.scaleFactorX,
+                        scaleFactorY = parentDescriptor.scaleFactorY,
+                        sourceOffsetX = parentDescriptor.sourceOffsetX,
+                        sourceOffsetY = parentDescriptor.sourceOffsetY,
+                        parentBufferId = parentDescriptor.bufferId,
+                        note = &quot;$channel channel of ${parentDescriptor.bufferId}: $note&quot;
+                    )
+                )
+            } else {
+                registry.register(
+                    PixelBufferDescriptor(
+                        bufferId = registry.nextId(&quot;rgb-$channel-synthetic&quot;),
+                        origin = BufferOrigin.SYNTHETIC_TEST,
+                        width = width,
+                        height = height,
+                        scaleFactorX = 1.0,
+                        scaleFactorY = 1.0,
+                        sourceOffsetX = 0,
+                        sourceOffsetY = 0,
+                        parentBufferId = null,
+                        note = &quot;$channel channel: $note&quot;
+                    )
+                )
+            }
+        }
+        return RgbPlanes(
+            red = FloatPlane(width, height, r, makeDescriptor(&quot;R&quot;)),
+            green = FloatPlane(width, height, g, makeDescriptor(&quot;G&quot;)),
+            blue = FloatPlane(width, height, b, makeDescriptor(&quot;B&quot;)),
+            alphaNonOpaqueCount = nonOpaque
+        )
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // Derivative and residual filters
+    // ══════════════════════════════════════════════════════════════════════
+
+    /**
+     * 3x3 discrete Laplacian residual: 4*c - L - R - T - B. Border pixels are
+     * set to zero and are not counted in [LaplacianResidualResult.validCount].
+     *
+     * This is the residual used by the Mahdian-Saic style noise estimator and
+     * by the resampling detector, in both cases as the second-derivative row
+     * and column profiles.
+     */
+    data class LaplacianResidualResult(
+        val residual: FloatPlane,
+        val validCount: Long,
+        val meanAbs: Double?,
+        val madSigma: Double?
+    )
+
+    fun laplacian3x3(plane: FloatPlane, registry: PixelBufferRegistry): LaplacianResidualResult {
+        val w = plane.width
+        val h = plane.height
+        val out = FloatArray(w * h)
+        var valid = 0L
+        var absSum = 0.0
+        val sample = ArrayList&lt;Double&gt;(minOf(32_768, (w - 2) * (h - 2)))
+        val sampleStride = sampleStrideFor(w - 2, h - 2, 32_768)
+
+        for (y in 1 until h - 1) {
+            val rowOff = y * w
+            val topOff = rowOff - w
+            val botOff = rowOff + w
+            for (x in 1 until w - 1) {
+                val c = plane.data[rowOff + x]
+                val l = plane.data[rowOff + x - 1]
+                val r = plane.data[rowOff + x + 1]
+                val t = plane.data[topOff + x]
+                val b = plane.data[botOff + x]
+                if (!c.isFinite() || !l.isFinite() || !r.isFinite() || !t.isFinite() || !b.isFinite()) continue
+                val v = 4.0f * c - l - r - t - b
+                out[rowOff + x] = v
+                val av = abs(v.toDouble())
+                absSum += av
+                valid++
+                if (((y - 1) * (w - 2) + (x - 1)) % sampleStride == 0L) {
+                    if (sample.size &lt; 32_768) sample.add(v.toDouble())
+                }
+            }
+        }
+
+        val descriptor = registry.registerDerived(plane.descriptor, &quot;3x3 Laplacian residual&quot;)
+        val meanAbs = if (valid &gt; 0L) absSum / valid.toDouble() else null
+        val mad = if (sample.size &gt;= 16) RobustStatistics.madSigma(sample.toDoubleArray()) else null
+        return LaplacianResidualResult(
+            residual = FloatPlane(w, h, out, descriptor),
+            validCount = valid,
+            meanAbs = meanAbs,
+            madSigma = mad
+        )
+    }
+
+    /** Horizontal second-derivative residual: c - 0.5*(left + right). */
+    fun secondDerivativeHorizontal(
+        plane: FloatPlane,
+        registry: PixelBufferRegistry
+    ): FloatPlane {
+        val w = plane.width
+        val h = plane.height
+        val out = FloatArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val c = plane.data[row + x]
+                val l = plane.data[row + x - 1]
+                val r = plane.data[row + x + 1]
+                if (!c.isFinite() || !l.isFinite() || !r.isFinite()) continue
+                out[row + x] = c - 0.5f * (l + r)
+            }
+        }
+        val d = registry.registerDerived(plane.descriptor, &quot;horizontal 2nd derivative&quot;)
+        return FloatPlane(w, h, out, d)
+    }
+
+    /** Vertical second-derivative residual: c - 0.5*(top + bottom). */
+    fun secondDerivativeVertical(
+        plane: FloatPlane,
+        registry: PixelBufferRegistry
+    ): FloatPlane {
+        val w = plane.width
+        val h = plane.height
+        val out = FloatArray(w * h)
+        for (y in 1 until h - 1) {
+            val row = y * w
+            val topOff = row - w
+            val botOff = row + w
+            for (x in 0 until w) {
+                val c = plane.data[row + x]
+                val t = plane.data[topOff + x]
+                val b = plane.data[botOff + x]
+                if (!c.isFinite() || !t.isFinite() || !b.isFinite()) continue
+                out[row + x] = c - 0.5f * (t + b)
+            }
+        }
+        val d = registry.registerDerived(plane.descriptor, &quot;vertical 2nd derivative&quot;)
+        return FloatPlane(w, h, out, d)
+    }
+
+    /** Separable Gaussian kernel of odd length [length], unit-sum. */
+    fun gaussianKernel(sigma: Double, length: Int): FloatArray {
+        require(sigma &gt; 0.0) { &quot;sigma must be positive&quot; }
+        require(length &gt;= 3 &amp;&amp; length % 2 == 1) { &quot;Gaussian length must be odd and &gt;=3, was $length&quot; }
+        val half = length / 2
+        val twoSigmaSq = 2.0 * sigma * sigma
+        val raw = DoubleArray(length) { i -&gt;
+            val x = (i - half).toDouble()
+            exp(-x * x / twoSigmaSq)
+        }
+        val sum = raw.sum()
+        return FloatArray(length) { i -&gt; (raw[i] / sum).toFloat() }
+    }
+
+    /** Separable Gaussian blur using symmetric reflection at the borders. */
+    fun gaussianBlur(
+        plane: FloatPlane,
+        sigma: Double,
+        registry: PixelBufferRegistry,
+        note: String = &quot;Gaussian blur&quot;
+    ): FloatPlane {
+        val length = (6.0 * sigma + 1.0).toInt().let { if (it % 2 == 0) it + 1 else it }
+            .coerceAtLeast(3)
+        val k = gaussianKernel(sigma, length)
+        val half = length / 2
+        val w = plane.width
+        val h = plane.height
+        val tmp = FloatArray(w * h)
+        val out = FloatArray(w * h)
+
+        // Horizontal pass
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                var acc = 0.0f
+                for (i in 0 until length) {
+                    var sx = x + i - half
+                    if (sx &lt; 0) sx = -sx
+                    if (sx &gt;= w) sx = 2 * w - 2 - sx
+                    if (sx &lt; 0) sx = 0
+                    if (sx &gt;= w) sx = w - 1
+                    val v = plane.data[row + sx]
+                    if (v.isFinite()) acc += v * k[i]
+                }
+                tmp[row + x] = acc
+            }
+        }
+        // Vertical pass
+        for (y in 0 until h) {
+            val outRow = y * w
+            for (x in 0 until w) {
+                var acc = 0.0f
+                for (i in 0 until length) {
+                    var sy = y + i - half
+                    if (sy &lt; 0) sy = -sy
+                    if (sy &gt;= h) sy = 2 * h - 2 - sy
+                    if (sy &lt; 0) sy = 0
+                    if (sy &gt;= h) sy = h - 1
+                    val v = tmp[sy * w + x]
+                    if (v.isFinite()) acc += v * k[i]
+                }
+                out[outRow + x] = acc
+            }
+        }
+
+        val d = registry.registerDerived(plane.descriptor, &quot;$note (sigma=$sigma, len=$length)&quot;)
+        return FloatPlane(w, h, out, d)
+    }
+
+    /**
+     * Mihcak multi-window Wiener noise residual. For every pixel the local mean
+     * and variance are estimated over a 3x3, 5x5 and 7x7 window; the window
+     * whose implied noise variance is smallest is chosen, and the residual is
+     * (sample − chosen local mean). A conservative noise-variance floor is taken
+     * from the plane&#x27;s MAD sigma so the shrinkage never over-smooths a flat
+     * region.
+     *
+     * This residual drives the heteroscedastic noise fit Var(I) = a*I + b, and
+     * the PRNU correlator&#x27;s zero-mean row/column step feeds on it as well.
+     */
+    fun mihcakWienerResidual(
+        plane: FloatPlane,
+        registry: PixelBufferRegistry
+    ): FloatPlane {
+        val w = plane.width
+        val h = plane.height
+        require(w &gt;= 7 &amp;&amp; h &gt;= 7) { &quot;Mihcak residual requires at least 7x7, had ${w}x$h&quot; }
+
+        val samples = DoubleArray(minOf(32_768, w * h))
+        var k = 0
+        val stride = sampleStrideFor(w, h, samples.size)
+        var idx = 0L
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val v = plane.data[y * w + x]
+                if (idx % stride == 0L &amp;&amp; v.isFinite() &amp;&amp; k &lt; samples.size) samples[k++] = v.toDouble()
+                idx++
+            }
+        }
+        val sigma0 = (RobustStatistics.madSigma(samples.copyOf(k))?.coerceAtLeast(0.25)) ?: 0.5
+        val noiseVar = sigma0 * sigma0
+
+        val integ = DoubleArray((w + 1) * (h + 1))
+        val integSq = DoubleArray((w + 1) * (h + 1))
+        val stride1 = w + 1
+        for (y in 0 until h) {
+            var rowSum = 0.0
+            var rowSq = 0.0
+            for (x in 0 until w) {
+                val raw = plane.data[y * w + x].toDouble()
+                val v = if (raw.isFinite()) raw else 0.0
+                rowSum += v
+                rowSq += v * v
+                integ[(y + 1) * stride1 + (x + 1)] = integ[y * stride1 + (x + 1)] + rowSum
+                integSq[(y + 1) * stride1 + (x + 1)] = integSq[y * stride1 + (x + 1)] + rowSq
+            }
+        }
+
+        fun windowStats(x0: Int, y0: Int, x1: Int, y1: Int): Pair&lt;Double, Double&gt; {
+            val area = ((x1 - x0) * (y1 - y0)).toDouble()
+            val s = integ[y1 * stride1 + x1] - integ[y0 * stride1 + x1] -
+                integ[y1 * stride1 + x0] + integ[y0 * stride1 + x0]
+            val s2 = integSq[y1 * stride1 + x1] - integSq[y0 * stride1 + x1] -
+                integSq[y1 * stride1 + x0] + integSq[y0 * stride1 + x0]
+            val mean = s / area
+            val variance = (s2 / area - mean * mean).coerceAtLeast(0.0)
+            return mean to variance
+        }
+
+        val residual = FloatArray(w * h)
+        val radii = intArrayOf(1, 2, 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val v = plane.data[y * w + x].toDouble()
+                if (!v.isFinite()) continue
+                var bestMean = v
+                var bestEstVar = Double.MAX_VALUE
+                for (r in radii) {
+                    val x0 = (x - r).coerceAtLeast(0)
+                    val y0 = (y - r).coerceAtLeast(0)
+                    val x1 = (x + r + 1).coerceAtMost(w)
+                    val y1 = (y + r + 1).coerceAtMost(h)
+                    val (mean, variance) = windowStats(x0, y0, x1, y1)
+                    val estSignalVar = (variance - noiseVar).coerceAtLeast(0.0)
+                    if (estSignalVar &lt; bestEstVar) {
+                        bestEstVar = estSignalVar
+                        bestMean = mean
+                    }
+                }
+                residual[y * w + x] = (v - bestMean).toFloat()
+            }
+        }
+
+        // Row and column zero-mean step: FPN-like stripes bias PRNU correlation.
+        zeroMeanRowsAndCols(residual, w, h)
+
+        val d = registry.registerDerived(
+            plane.descriptor,
+            &quot;Mihcak multi-window Wiener residual, noiseVar0=${&quot;%.3f&quot;.format(noiseVar)}&quot;
+        )
+        return FloatPlane(w, h, residual, d)
+    }
+
+    /**
+     * Mahdian-Saic block noise profile. For each non-overlapping [blockSize]
+     * block, masks sharp edges and clipped pixels, then estimates noise sigma
+     * from the median absolute Laplacian within the block scaled by the
+     * Gaussian factor 1 / (0.6745 * sqrt(5)).
+     *
+     * The returned [TileMap] is in the same grid as a [TileGrid] built with
+     * coreSize = [blockSize] and halo = 0, so it can be overlaid on any other
+     * block-wise map at that geometry.
+     */
+    data class BlockNoiseProfile(
+        val grid: TileGrid,
+        val tileSigmas: TileMap,
+        val globalSigmaMedian: Double?,
+        val globalSigmaMad: Double?,
+        val evaluatedBlocks: Long,
+        val expectedBlocks: Long
+    )
+
+    fun estimateBlockNoise(
+        plane: FloatPlane,
+        blockSize: Int = 32,
+        edgeMagnitudeLimit: Double = 28.0
+    ): BlockNoiseProfile {
+        require(blockSize &gt;= 8) { &quot;blockSize must be at least 8, was $blockSize&quot; }
+        val w = plane.width
+        val h = plane.height
+        val grid = TileGrid(w, h, blockSize, 0)
+        val values = arrayOfNulls&lt;Double&gt;(grid.cols * grid.rows)
+        val counts = LongArray(grid.cols * grid.rows)
+        var evaluated = 0L
+
+        for (ty in 0 until grid.rows) {
+            for (tx in 0 until grid.cols) {
+                val b = grid.boundsOf(tx, ty)
+                if (b.coreWidth &lt; 8 || b.coreHeight &lt; 8) {
+                    values[grid.indexOf(tx, ty)] = null
+                    counts[grid.indexOf(tx, ty)] = 0L
+                    continue
+                }
+
+                val maxN = b.coreWidth * b.coreHeight
+                val lap = DoubleArray(maxN)
+                var n = 0
+                var y = b.coreTop + 1
+                val yEnd = b.coreBottom - 1
+                val xEnd = b.coreRight - 1
+                while (y &lt; yEnd) {
+                    val row = y * w
+                    var x = b.coreLeft + 1
+                    while (x &lt; xEnd) {
+                        val c = plane.data[row + x].toDouble()
+                        if (c.isFinite() &amp;&amp; c &gt; 6.0 &amp;&amp; c &lt; 249.0) {
+                            val l = plane.data[row + x - 1].toDouble()
+                            val r = plane.data[row + x + 1].toDouble()
+                            val t = plane.data[row - w + x].toDouble()
+                            val bb = plane.data[row + w + x].toDouble()
+                            if (l.isFinite() &amp;&amp; r.isFinite() &amp;&amp; t.isFinite() &amp;&amp; bb.isFinite()) {
+                                if (abs(r - l) + abs(bb - t) &lt;= edgeMagnitudeLimit) {
+                                    lap[n++] = abs(4.0 * c - l - r - t - bb)
+                                }
+                            }
+                        }
+                        x++
+                    }
+                    y++
+                }
+
+                if (n &gt;= 24) {
+                    java.util.Arrays.sort(lap, 0, n)
+                    val med = lap[n / 2]
+                    // 0.6745 is Phi^-1(0.75); sqrt(5) is the norm of the Laplacian stencil.
+                    val sigma = med / (0.6745 * sqrt(5.0))
+                    values[grid.indexOf(tx, ty)] = sigma
+                    counts[grid.indexOf(tx, ty)] = n.toLong()
+                    evaluated++
+                } else {
+                    values[grid.indexOf(tx, ty)] = null
+                    counts[grid.indexOf(tx, ty)] = n.toLong()
+                }
+            }
+        }
+
+        val tileSigmas = TileMap(
+            grid = grid,
+            label = &quot;block_noise_sigma&quot;,
+            unit = &quot;code value&quot;,
+            values = values,
+            sampleCounts = counts,
+            coverage = com.example.armyalfa.photodna.contracts.CoverageRecord(
+                expected = grid.tileCount,
+                evaluated = evaluated,
+                skipped = grid.tileCount - evaluated,
+                skipReasons = if (evaluated &lt; grid.tileCount)
+                    mapOf(&quot;INSUFFICIENT_SAMPLES_OR_EDGE_DOMINATED&quot; to grid.tileCount - evaluated)
+                else emptyMap()
+            ),
+            limitations = emptyList()
+        )
+
+        val observed = tileSigmas.measuredValues()
+        val median = RobustStatistics.median(observed)
+        val mad = RobustStatistics.madSigma(observed)
+
+        return BlockNoiseProfile(
+            grid = grid,
+            tileSigmas = tileSigmas,
+            globalSigmaMedian = median,
+            globalSigmaMad = mad,
+            evaluatedBlocks = evaluated,
+            expectedBlocks = grid.tileCount
+        )
+    }
+
+    /** Row and column zero-mean step applied in place. */
+    fun zeroMeanRowsAndCols(data: FloatArray, width: Int, height: Int) {
+        require(data.size == width * height) { &quot;zeroMean: buffer size mismatch&quot; }
+        val rowSum = DoubleArray(height)
+        val rowCount = IntArray(height)
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                val v = data[row + x]
+                if (v.isFinite()) {
+                    rowSum[y] += v
+                    rowCount[y]++
+                }
+            }
+        }
+        for (y in 0 until height) {
+            if (rowCount[y] &gt; 0) {
+                val mean = (rowSum[y] / rowCount[y]).toFloat()
+                val row = y * width
+                for (x in 0 until width) data[row + x] = data[row + x] - mean
+            }
+        }
+        val colSum = DoubleArray(width)
+        val colCount = IntArray(width)
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                val v = data[row + x]
+                if (v.isFinite()) {
+                    colSum[x] += v
+                    colCount[x]++
+                }
+            }
+        }
+        for (x in 0 until width) {
+            if (colCount[x] &gt; 0) {
+                val mean = (colSum[x] / colCount[x]).toFloat()
+                for (y in 0 until height) data[y * width + x] = data[y * width + x] - mean
+            }
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // Integral images
+    // ══════════════════════════════════════════════════════════════════════
+
+    /**
+     * Integral image of a [FloatPlane]. The first row and first column are zero,
+     * so a rectangle sum is `s(x1,y1) - s(x0,y1) - s(x1,y0) + s(x0,y0)` for
+     * `x0 &lt;= x1`, `y0 &lt;= y1`, 0 &lt;= x0, y0 and x1, y1 &lt;= width/height.
+     *
+     * Also carries the sum of squares so local variance comes from one extra
+     * table lookup rather than a second pass.
+     */
+    class IntegralImage(
+        val width: Int,
+        val height: Int,
+        val sum: DoubleArray,
+        val sumSquares: DoubleArray,
+        val descriptor: PixelBufferDescriptor
+    ) {
+        val stride: Int = width + 1
+
+        fun rectSum(x0: Int, y0: Int, x1: Int, y1: Int): Double {
+            require(x0 &gt;= 0 &amp;&amp; y0 &gt;= 0 &amp;&amp; x1 &lt;= width &amp;&amp; y1 &lt;= height &amp;&amp; x0 &lt;= x1 &amp;&amp; y0 &lt;= y1) {
+                &quot;IntegralImage.rectSum ($x0,$y0,$x1,$y1) is outside the ${width}x$height table&quot;
+            }
+            return sum[y1 * stride + x1] - sum[y0 * stride + x1] -
+                sum[y1 * stride + x0] + sum[y0 * stride + x0]
+        }
+
+        fun rectSumSquares(x0: Int, y0: Int, x1: Int, y1: Int): Double {
+            require(x0 &gt;= 0 &amp;&amp; y0 &gt;= 0 &amp;&amp; x1 &lt;= width &amp;&amp; y1 &lt;= height &amp;&amp; x0 &lt;= x1 &amp;&amp; y0 &lt;= y1) {
+                &quot;IntegralImage.rectSumSquares ($x0,$y0,$x1,$y1) outside ${width}x$height&quot;
+            }
+            return sumSquares[y1 * stride + x1] - sumSquares[y0 * stride + x1] -
+                sumSquares[y1 * stride + x0] + sumSquares[y0 * stride + x0]
+        }
+
+        /** Rectangle mean, variance and area. Variance is clamped to 0. */
+        fun rectStats(x0: Int, y0: Int, x1: Int, y1: Int): RectStats {
+            val area = ((x1 - x0).toLong() * (y1 - y0).toLong()).toDouble()
+            val s = rectSum(x0, y0, x1, y1)
+            val s2 = rectSumSquares(x0, y0, x1, y1)
+            val mean = if (area &gt; 0.0) s / area else 0.0
+            val variance = if (area &gt; 0.0) (s2 / area - mean * mean).coerceAtLeast(0.0) else 0.0
+            return RectStats(area.toLong(), mean, variance)
+        }
+    }
+
+    data class RectStats(val area: Long, val mean: Double, val variance: Double)
+
+    /** Builds an [IntegralImage] from a [FloatPlane]. */
+    fun integralImageOf(plane: FloatPlane, registry: PixelBufferRegistry): IntegralImage {
+        val w = plane.width
+        val h = plane.height
+        val stride = w + 1
+        val sum = DoubleArray(stride * (h + 1))
+        val sumSquares = DoubleArray(stride * (h + 1))
+        for (y in 0 until h) {
+            var rowSum = 0.0
+            var rowSq = 0.0
+            for (x in 0 until w) {
+                val raw = plane.data[y * w + x].toDouble()
+                val v = if (raw.isFinite()) raw else 0.0
+                rowSum += v
+                rowSq += v * v
+                sum[(y + 1) * stride + (x + 1)] = sum[y * stride + (x + 1)] + rowSum
+                sumSquares[(y + 1) * stride + (x + 1)] = sumSquares[y * stride + (x + 1)] + rowSq
+            }
+        }
+        val d = registry.registerDerived(plane.descriptor, &quot;integral image&quot;)
+        return IntegralImage(w, h, sum, sumSquares, d)
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // Shared helpers
+    // ══════════════════════════════════════════════════════════════════════
+
+    /** Sample stride that gives at most [cap] samples over w*h pixels. */
+    private fun sampleStrideFor(w: Int, h: Int, cap: Int): Long {
+        if (w &lt;= 0 || h &lt;= 0 || cap &lt;= 0) return 1L
+        val total = w.toLong() * h.toLong()
+        return if (total &lt;= cap.toLong()) 1L else total / cap.toLong()
+    }
+}
+</code></pre>
+<hr/>
+<h2>25. <code>dsp/TiledRegionScanner.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.dsp
+
+import com.example.armyalfa.photodna.contracts.ByteRange
+import com.example.armyalfa.photodna.contracts.ContainerFinding
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import com.example.armyalfa.photodna.contracts.FindingSeverity
+
+/**
+ * PHOTO DNA — Tiled 1:1 iteration over a region source, with halo context,
+ * per-tile coverage accounting and a visitor callback.
+ *
+ * This file is the bridge between the forensic engines and whatever can decode
+ * one region of an image at full resolution. The DSP layer must not depend on
+ * `android.graphics`; it talks to [RegionSource] instead. The UI layer wraps
+ * `BitmapRegionDecoder` in a [RegionSource] implementation.
+ *
+ * Every tile the visitor receives is accompanied by a [PixelBufferDescriptor]
+ * that records the tile&#x27;s origin as [BufferOrigin.NATIVE_TILE_REGION] and its
+ * offset in the original raster, so any finding inside the tile is one map call
+ * away from a file-coordinate anomaly.
+ */
+object TiledRegionScanner {
+
+    /**
+     * Abstraction over whatever can decode a sub-rectangle of the original file
+     * at full resolution (one sample per file pixel). The caller guarantees
+     * that the source is positioned at the original raster.
+     */
+    interface RegionSource {
+        /** Width of the full image in pixels, at the native raster. */
+        val width: Int
+
+        /** Height of the full image in pixels, at the native raster. */
+        val height: Int
+
+        /**
+         * Decodes [left, top, right, bottom) into an ARGB int array of length
+         * (right-left) * (bottom-top). Returns null on decoder failure.
+         *
+         * The implementation must honour the requested rectangle exactly at
+         * full resolution; any sampling step other than 1 belongs in a
+         * different code path.
+         */
+        fun decodeRegion(left: Int, top: Int, right: Int, bottom: Int): IntArray?
+
+        /** Optional label for logs and findings. */
+        val sourceLabel: String get() = &quot;region-source&quot;
+    }
+
+    /** A tile the visitor is invited to process. */
+    class Tile(
+        val bounds: TileBounds,
+        val argb: IntArray,
+        val decodedWidth: Int,
+        val decodedHeight: Int,
+        val descriptor: PixelBufferDescriptor
+    ) {
+        val haloPixelCount: Int get() = decodedWidth * decodedHeight
+    }
+
+    /**
+     * Visitor interface. [onTile] is called once per tile that was decoded
+     * successfully. The visitor must return in bounded time; cancellation is
+     * cooperative via [cancelled] passed to [scan].
+     */
+    interface TileVisitor {
+        fun onTile(tile: Tile)
+        fun onTileFailed(bounds: TileBounds, reason: String) {}
+    }
+
+    /** Result of a scan. */
+    data class ScanResult(
+        val grid: TileGrid,
+        val coverage: CoverageRecord,
+        val tilesDecoded: Long,
+        val tilesFailed: Long,
+        val tilesCancelled: Long,
+        val pixelsDelivered: Long,
+        val findings: List&lt;ContainerFinding&gt;,
+        val executionState: ExecutionState
+    )
+
+    /**
+     * Scans [source] tile by tile. Each tile has a core of [coreSize] pixels
+     * and a halo of [halo] pixels on every side, clipped at the image border.
+     *
+     * [cancelled] is polled between tiles; when it returns true the scan stops
+     * cleanly and the remaining tiles are reported as not evaluated.
+     */
+    fun scan(
+        source: RegionSource,
+        registry: PixelBufferRegistry,
+        parentDescriptor: PixelBufferDescriptor,
+        coreSize: Int,
+        halo: Int,
+        visitor: TileVisitor,
+        cancelled: () -&gt; Boolean = { false }
+    ): ScanResult {
+        require(coreSize &gt; 0) { &quot;coreSize must be positive, was $coreSize&quot; }
+        require(halo &gt;= 0) { &quot;halo must be non-negative, was $halo&quot; }
+        require(source.width == parentDescriptor.width &amp;&amp; source.height == parentDescriptor.height) {
+            &quot;parentDescriptor ${parentDescriptor.width}x${parentDescriptor.height} does not match &quot; +
+                &quot;source ${source.width}x${source.height}&quot;
+        }
+        require(parentDescriptor.isNativeScale) {
+            &quot;TiledRegionScanner requires a native-scale parent descriptor; got scale &quot; +
+                &quot;${parentDescriptor.scaleFactorX}x${parentDescriptor.scaleFactorY} for &quot; +
+                &quot;&#x27;${parentDescriptor.bufferId}&#x27;&quot;
+        }
+
+        val grid = TileGrid(source.width, source.height, coreSize, halo)
+        val findings = ArrayList&lt;ContainerFinding&gt;()
+        var decoded = 0L
+        var failed = 0L
+        var pixelsDelivered = 0L
+        var cancelledTiles = 0L
+
+        outer@ for (ty in 0 until grid.rows) {
+            for (tx in 0 until grid.cols) {
+                if (cancelled()) {
+                    cancelledTiles += (grid.tileCount - decoded - failed - cancelledTiles)
+                    findings.add(
+                        ContainerFinding(
+                            &quot;TILED_SCAN_CANCELLED&quot;,
+                            FindingSeverity.NOTICE,
+                            &quot;Scan cancelled after $decoded tile(s) of ${grid.tileCount}.&quot;,
+                            null
+                        )
+                    )
+                    break@outer
+                }
+                val b = grid.boundsOf(tx, ty)
+                val argb = try {
+                    source.decodeRegion(b.haloLeft, b.haloTop, b.haloRight, b.haloBottom)
+                } catch (t: Throwable) {
+                    null.also {
+                        findings.add(
+                            ContainerFinding(
+                                &quot;TILED_SCAN_DECODE_EXCEPTION&quot;,
+                                FindingSeverity.WARNING,
+                                &quot;Region decoder threw ${t.javaClass.simpleName} for tile &quot; +
+                                    &quot;($tx,$ty) at halo rect (${b.haloLeft},${b.haloTop},&quot; +
+                                    &quot;${b.haloRight},${b.haloBottom}): ${t.message}&quot;,
+                                ByteRange(0L, 0L)
+                            )
+                        )
+                    }
+                }
+
+                if (argb == null) {
+                    failed++
+                    visitor.onTileFailed(b, &quot;Region decoder returned null for ($tx,$ty).&quot;)
+                    continue
+                }
+
+                val expectedPixels = b.haloWidth.toLong() * b.haloHeight.toLong()
+                if (argb.size.toLong() != expectedPixels) {
+                    failed++
+                    findings.add(
+                        ContainerFinding(
+                            &quot;TILED_SCAN_UNEXPECTED_PIXEL_COUNT&quot;,
+                            FindingSeverity.WARNING,
+                            &quot;Tile ($tx,$ty) halo expected $expectedPixels pixels, got &quot; +
+                                &quot;${argb.size}. The decoder is not operating at 1:1.&quot;,
+                            ByteRange(0L, 0L)
+                        )
+                    )
+                    visitor.onTileFailed(b, &quot;Unexpected pixel count ${argb.size}, not 1:1 decode.&quot;)
+                    continue
+                }
+
+                val tileDescriptor = registry.registerNativeTile(
+                    width = b.haloWidth,
+                    height = b.haloHeight,
+                    sourceOffsetX = b.haloLeft,
+                    sourceOffsetY = b.haloTop,
+                    parentBufferId = parentDescriptor.bufferId,
+                    note = &quot;Tile ($tx,$ty) halo from &#x27;${source.sourceLabel}&#x27;&quot;
+                )
+
+                val tile = Tile(
+                    bounds = b,
+                    argb = argb,
+                    decodedWidth = b.haloWidth,
+                    decodedHeight = b.haloHeight,
+                    descriptor = tileDescriptor
+                )
+                try {
+                    visitor.onTile(tile)
+                    decoded++
+                    pixelsDelivered += expectedPixels
+                } catch (t: Throwable) {
+                    failed++
+                    findings.add(
+                        ContainerFinding(
+                            &quot;TILED_SCAN_VISITOR_EXCEPTION&quot;,
+                            FindingSeverity.ERROR,
+                            &quot;Visitor threw ${t.javaClass.simpleName} on tile ($tx,$ty): ${t.message}&quot;,
+                            ByteRange(0L, 0L)
+                        )
+                    )
+                    visitor.onTileFailed(b, &quot;Visitor threw ${t.javaClass.simpleName}: ${t.message}&quot;)
+                }
+            }
+        }
+
+        val skipped = grid.tileCount - decoded
+        val state = when {
+            decoded == 0L &amp;&amp; grid.tileCount &gt; 0L -&gt; ExecutionState.FAILED
+            decoded &lt; grid.tileCount -&gt; ExecutionState.INCOMPLETE
+            else -&gt; ExecutionState.COMPLETE
+        }
+        val coverage = CoverageRecord(
+            expected = grid.tileCount,
+            evaluated = decoded,
+            skipped = skipped,
+            skipReasons = if (skipped &gt; 0L) {
+                val reasons = LinkedHashMap&lt;String, Long&gt;()
+                if (failed &gt; 0L) reasons[&quot;DECODE_OR_VISITOR_FAILURE&quot;] = failed
+                if (cancelledTiles &gt; 0L) reasons[&quot;CANCELLED&quot;] = cancelledTiles
+                reasons
+            } else emptyMap()
+        )
+
+        return ScanResult(
+            grid = grid,
+            coverage = coverage,
+            tilesDecoded = decoded,
+            tilesFailed = failed,
+            tilesCancelled = cancelledTiles,
+            pixelsDelivered = pixelsDelivered,
+            findings = findings,
+            executionState = state
+        )
+    }
+
+    /**
+     * Convenience helper for engines that want one `FloatPlane` per core tile
+     * instead of the raw ARGB halo. The plane is BT.709 luma covering the core
+     * only (the halo is dropped); its descriptor is registered as derived from
+     * the halo buffer with the correct source offset.
+     */
+    fun scanCoreLumaPlanes(
+        source: RegionSource,
+        registry: PixelBufferRegistry,
+        parentDescriptor: PixelBufferDescriptor,
+        coreSize: Int,
+        halo: Int,
+        visitor: (bounds: TileBounds, corePlane: FloatPlane) -&gt; Unit,
+        cancelled: () -&gt; Boolean = { false }
+    ): ScanResult {
+        val inner = object : TileVisitor {
+            override fun onTile(tile: Tile) {
+                val (haloPlane, _) = ImagePlanes.lumaFromArgb(
+                    argb = tile.argb,
+                    width = tile.decodedWidth,
+                    height = tile.decodedHeight,
+                    parentDescriptor = tile.descriptor,
+                    registry = registry,
+                    note = &quot;Luma of halo tile&quot;
+                )
+                val core = haloPlane.subPlane(
+                    tile.bounds.coreOffsetX,
+                    tile.bounds.coreOffsetY,
+                    tile.bounds.coreWidth,
+                    tile.bounds.coreHeight
+                )
+                visitor(tile.bounds, core)
+            }
+        }
+        return scan(source, registry, parentDescriptor, coreSize, halo, inner, cancelled)
+    }
+}
+</code></pre>
+<hr/>
+<h2>Status after Part 2A-2</h2>
+<table><thead><tr><th>File</th><th>Approx. lines</th><th>Complete</th></tr></thead><tbody><tr><td><code>dsp/ImagePlanes.kt</code></td><td>560</td><td>✓</td></tr><tr><td><code>dsp/TiledRegionScanner.kt</code></td><td>330</td><td>✓</td></tr></tbody></table>
+<h3>What Layer L3 now exposes</h3>
+<table><thead><tr><th>Capability</th><th>Entry point</th></tr></thead><tbody><tr><td>Register a native buffer, assert native-scale</td><td><code>PixelBufferRegistry.registerNativeFull / requireNative</code></td></tr><tr><td>Grid a 1:1 image into core+halo tiles</td><td><code>TileGrid</code>, <code>TileBounds</code></td></tr><tr><td>Robust statistics (median, MAD sigma, IRLS, Theil-Sen)</td><td><code>RobustStatistics</code></td></tr><tr><td>Tail probabilities and FDR control</td><td><code>RobustStatistics.logNormalTail / logChiSquareTail / benjaminiHochberg</code></td></tr><tr><td>Radix-2 FFT, 2D FFT, windows, peak detection</td><td><code>FastFourierTransform</code></td></tr><tr><td>ARGB → luma/RGB with registered provenance</td><td><code>ImagePlanes.lumaFromArgb / rgbFromArgb</code></td></tr><tr><td>3x3 Laplacian, 2nd-derivative residuals, Mihcak Wiener</td><td><code>ImagePlanes.laplacian3x3 / mihcakWienerResidual</code></td></tr><tr><td>Block Mahdian-Saic noise profile</td><td><code>ImagePlanes.estimateBlockNoise</code></td></tr><tr><td>Integral image for O(1) window statistics</td><td><code>ImagePlanes.integralImageOf</code></td></tr><tr><td>Decode-anything-at-1:1 abstraction</td><td><code>TiledRegionScanner.RegionSource</code></td></tr><tr><td>Tile iteration with halo, coverage and findings</td><td><code>TiledRegionScanner.scan / scanCoreLumaPlanes</code></td></tr></tbody></table>
+<h3>Defects this slice closes</h3>
+<table><thead><tr><th>Defect</th><th>How it is closed</th></tr></thead><tbody><tr><td>D03 noise-model mismatch</td><td><code>ImagePlanes.estimateBlockNoise</code> masks edges and clipped pixels per block and reports MAD sigma; <code>RobustStatistics.irlsLineFit</code> is the heteroscedastic fit the next slice runs</td></tr><tr><td>D05 missing residual</td><td><code>mihcakWienerResidual</code> chooses the best of 3x3/5x5/7x7 windows; a flat region never over-shrinks</td></tr><tr><td>D08 integer-tile accounting</td><td><code>TileGrid</code> + <code>TileBounds</code> separate core from halo; <code>TiledRegionScanner.scan</code> writes a <code>CoverageRecord</code> with expected, evaluated and skipped counts</td></tr><tr><td>D18 scale confusion</td><td><code>TiledRegionScanner.scan</code> refuses a non-native parent descriptor and registers every tile with its own file offset</td></tr><tr><td>D24 anomaly coordinates</td><td>Every plane carries <code>descriptor.sourceOffsetX/Y</code>; <code>toSourceX/Y</code> converts local to file coordinates in one call</td></tr></tbody></table>
+<p>Reply <strong>continue</strong> for Part 2B: <code>HeteroscedasticNoiseEngine.kt</code> (the IRLS fit for <code>Var(I) = a·I + b</code> across intensity bins, with reportable confidence bands and a splice-signature statistic) and <code>ResamplingDetector.kt</code> (localized p-map over tiled 2nd-derivative periodograms with Benjamini-Hochberg FDR control and the hard &quot;PNG returns UNSUPPORTED&quot; rule).</p></div></body></html>

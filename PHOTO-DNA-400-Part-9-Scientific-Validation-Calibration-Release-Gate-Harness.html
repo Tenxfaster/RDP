@@ -1,0 +1,2641 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PHOTO DNA 4.0.0 — Part 9</h1>
+<h2>§161–§180 · Scientific Validation, Calibration and Release-Gate Harness</h2>
+<p><strong>Status:</strong> complete, zero-placeholder, zero-TODO Kotlin. Ten pure-JVM files (no <code>android.*</code>), seven JUnit 4 test classes that generate every corpus, mask and score at test time. Package root <code>com.example.armyalfa.photodna.validation</code>. No new Gradle dependency.</p>
+<p>This part closes <strong>D24</strong> (reports showed 20 anomalies with an empty anomaly array: count and array were produced by different code paths and never reconciled) and turns the program&#x27;s &quot;no benchmark numbers measured&quot; caveat into a mechanism that produces, checks and seals those numbers. Nothing in this part invents a metric; every number in a <code>ReleaseGateReport</code> is computed from labelled data whose SHA-256 was recorded before the run started.</p>
+<hr/>
+<h2>§161 — What a validation harness must guarantee, and what it must refuse</h2>
+<h3>161.1 The four failure modes this part removes</h3>
+<table><thead><tr><th>Failure mode</th><th>Why it is fatal to &quot;single binary scientific proof&quot;</th><th>Mechanism in Part 9</th></tr></thead><tbody><tr><td>Corpus drift</td><td>A metric computed on files that changed since labelling describes nothing</td><td>Corpus manifest with per-item SHA-256; any mismatch aborts the run with <code>CORPUS_DIGEST_MISMATCH</code></td></tr><tr><td>Leakage between folds</td><td>A rotated copy of a training image in the validation fold inflates every metric</td><td>Folds are stratified by <strong>source image id</strong>, never by file; all variants of one source land in one fold</td></tr><tr><td>Calibrating on the holdout</td><td>A threshold chosen on the fold it is scored on reports an optimistic number that will not reproduce</td><td><code>ThresholdCalibrator</code> is handed k−1 folds and is structurally unable to see the holdout</td></tr><tr><td>Undefined metrics reported as zero</td><td>Precision with zero predicted positives is undefined, not 0.0; reporting 0.0 looks like a real measurement</td><td><code>MetricValue</code> is a sealed type; <code>Undefined(reason)</code> propagates to the gate and fails it unless explicitly allowed</td></tr></tbody></table>
+<h3>161.2 Honest scope</h3>
+<p>This harness runs on-device or on a JVM against a corpus directory the examiner supplies. It does <strong>not</strong> ship CASIA v2 or CoMoFoD: those datasets have their own licences and are downloaded by the operator. Part 9 ships the manifest format, the readers and the gates; the JUnit suite proves the harness with synthetic corpora it generates itself, so the suite is green with no external download. Benchmark numbers for the real engines appear only after the operator runs the harness on real data; the report records which corpus, which digest and which device produced them.</p>
+<h3>161.3 What &quot;fail closed&quot; means here</h3>
+<p>A release gate is a predicate over a <code>ReleaseGateReport</code>. The default outcome is <code>BLOCKED</code>. The gate moves to <code>PASSED</code> only when every required corpus is present and digest-clean, every required metric is <code>Defined</code>, every regression bound is satisfied and the anomaly reconciliation invariant (D24) holds for every evaluated report. A missing input is never &quot;skipped&quot;; it is a named block reason in the report.</p>
+<hr/>
+<h2>§162 — File manifest for Part 9</h2>
+<table><thead><tr><th>#</th><th>Path under <code>app/src/main/java/com/example/armyalfa/photodna/validation/</code></th></tr></thead><tbody><tr><td>1</td><td><code>corpus/CorpusContracts.kt</code></td></tr><tr><td>2</td><td><code>corpus/CorpusManifest.kt</code></td></tr><tr><td>3</td><td><code>corpus/CorpusVerifier.kt</code></td></tr><tr><td>4</td><td><code>mask/GroundTruthMask.kt</code></td></tr><tr><td>5</td><td><code>mask/PngMaskReader.kt</code></td></tr><tr><td>6</td><td><code>folds/StratifiedFolds.kt</code></td></tr><tr><td>7</td><td><code>metrics/ForensicMetrics.kt</code></td></tr><tr><td>8</td><td><code>calibration/ThresholdCalibrator.kt</code></td></tr><tr><td>9</td><td><code>stress/StressMatrix.kt</code></td></tr><tr><td>10</td><td><code>gate/ReleaseGate.kt</code></td></tr></tbody></table>
+<table><thead><tr><th>#</th><th>Path under <code>app/src/test/java/com/example/armyalfa/photodna/validation/</code></th></tr></thead><tbody><tr><td>11</td><td><code>corpus/CorpusManifestTest.kt</code></td></tr><tr><td>12</td><td><code>mask/PngMaskReaderTest.kt</code></td></tr><tr><td>13</td><td><code>folds/StratifiedFoldsTest.kt</code></td></tr><tr><td>14</td><td><code>metrics/ForensicMetricsTest.kt</code></td></tr><tr><td>15</td><td><code>calibration/ThresholdCalibratorTest.kt</code></td></tr><tr><td>16</td><td><code>stress/StressMatrixTest.kt</code></td></tr><tr><td>17</td><td><code>gate/ReleaseGateTest.kt</code></td></tr></tbody></table>
+<p>Part 9 depends on Part 8&#x27;s <code>ContentDigest</code>, <code>DeterministicJson</code> and <code>JsonValue</code> (all pure JVM) and on nothing else.</p>
+<hr/>
+<h2>§163 — <code>corpus/CorpusContracts.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.corpus
+
+/**
+ * Immutable contracts describing a labelled validation corpus.
+ *
+ * A corpus item is one file on disk plus its label. The label is never inferred from a
+ * filename at run time: it was recorded in the manifest when the corpus was sealed, and
+ * the manifest carries the item&#x27;s SHA-256 so the label and the bytes cannot drift apart.
+ */
+
+/** Ground-truth class of an item. Exactly two classes: the harness scores a binary detector. */
+enum class GroundTruth(val wireName: String) {
+    AUTHENTIC(&quot;AUTHENTIC&quot;),
+    MANIPULATED(&quot;MANIPULATED&quot;);
+
+    companion object {
+        fun fromWireName(name: String): GroundTruth? = values().firstOrNull { it.wireName == name }
+    }
+}
+
+/**
+ * How a manipulated item was produced. Drives per-family metrics: a copy-move engine is
+ * scored on COPY_MOVE items, not on splices it was never designed to find.
+ */
+enum class ManipulationFamily(val wireName: String) {
+    NONE(&quot;NONE&quot;),
+    COPY_MOVE(&quot;COPY_MOVE&quot;),
+    SPLICE(&quot;SPLICE&quot;),
+    RESAMPLE(&quot;RESAMPLE&quot;),
+    NOISE_INCONSISTENCY(&quot;NOISE_INCONSISTENCY&quot;),
+    DOUBLE_JPEG(&quot;DOUBLE_JPEG&quot;),
+    INPAINT(&quot;INPAINT&quot;),
+    GENERATIVE(&quot;GENERATIVE&quot;),
+    UNKNOWN(&quot;UNKNOWN&quot;);
+
+    companion object {
+        fun fromWireName(name: String): ManipulationFamily? = values().firstOrNull { it.wireName == name }
+    }
+}
+
+/**
+ * Hard-negative challenge category for authentic items. Used to report false-positive
+ * rate per natural-texture class, because a detector that is clean on portraits and
+ * fires on every brick wall is not clean.
+ */
+enum class ChallengeClass(val wireName: String) {
+    NONE(&quot;NONE&quot;),
+    BRICKWORK(&quot;BRICKWORK&quot;),
+    TEXTILE(&quot;TEXTILE&quot;),
+    FOLIAGE(&quot;FOLIAGE&quot;),
+    SCREEN_MOIRE(&quot;SCREEN_MOIRE&quot;),
+    REPEATED_WINDOWS(&quot;REPEATED_WINDOWS&quot;),
+    LOW_LIGHT(&quot;LOW_LIGHT&quot;),
+    HDR_TONEMAP(&quot;HDR_TONEMAP&quot;),
+    PORTRAIT_BOKEH(&quot;PORTRAIT_BOKEH&quot;),
+    FLAT_FIELD(&quot;FLAT_FIELD&quot;);
+
+    companion object {
+        fun fromWireName(name: String): ChallengeClass? = values().firstOrNull { it.wireName == name }
+    }
+}
+
+/** One labelled file. */
+data class CorpusItem(
+    /** Stable id unique within the corpus. */
+    val itemId: String,
+    /**
+     * Id of the untouched source photograph this item derives from. Every variant of one
+     * photograph (its forgery, its recompressed copy, its rotated copy) shares a sourceId.
+     * Fold assignment is by sourceId, which is the whole leakage defence.
+     */
+    val sourceId: String,
+    val relativePath: String,
+    val sha256Hex: String,
+    val lengthBytes: Long,
+    val truth: GroundTruth,
+    val family: ManipulationFamily,
+    val challenge: ChallengeClass,
+    /** Relative path of the PNG ground-truth mask, or null for authentic items. */
+    val maskRelativePath: String?,
+    val maskSha256Hex: String?,
+    val declaredWidth: Int,
+    val declaredHeight: Int
+) {
+    init {
+        require(itemId.isNotBlank()) { &quot;itemId must not be blank&quot; }
+        require(sourceId.isNotBlank()) { &quot;sourceId must not be blank&quot; }
+        require(relativePath.isNotBlank()) { &quot;relativePath must not be blank&quot; }
+        require(sha256Hex.length == 64) { &quot;sha256Hex must be 64 hex chars, was ${sha256Hex.length}&quot; }
+        require(lengthBytes &gt; 0L) { &quot;lengthBytes must be positive&quot; }
+        require(declaredWidth &gt; 0 &amp;&amp; declaredHeight &gt; 0) { &quot;declared dimensions must be positive&quot; }
+        if (truth == GroundTruth.AUTHENTIC) {
+            require(family == ManipulationFamily.NONE) { &quot;authentic item must have family NONE&quot; }
+            require(maskRelativePath == null) { &quot;authentic item must not carry a mask&quot; }
+        } else {
+            require(family != ManipulationFamily.NONE) { &quot;manipulated item must declare a family&quot; }
+        }
+        if (maskRelativePath != null) {
+            require(maskSha256Hex != null &amp;&amp; maskSha256Hex.length == 64) { &quot;mask digest required with mask path&quot; }
+        }
+    }
+}
+
+/** Identity of the corpus as a whole. */
+data class CorpusIdentity(
+    val corpusId: String,
+    val displayName: String,
+    val licenceNote: String,
+    val sealedAtUtcMillis: Long,
+    val sealedByToolVersion: String
+) {
+    init {
+        require(corpusId.isNotBlank()) { &quot;corpusId must not be blank&quot; }
+        require(sealedAtUtcMillis &gt; 0L) { &quot;sealedAtUtcMillis must be positive&quot; }
+    }
+}
+
+enum class CorpusProblem {
+    MANIFEST_MISSING,
+    MANIFEST_MALFORMED,
+    MANIFEST_DIGEST_MISMATCH,
+    ITEM_MISSING,
+    ITEM_DIGEST_MISMATCH,
+    ITEM_LENGTH_MISMATCH,
+    MASK_MISSING,
+    MASK_DIGEST_MISMATCH,
+    DUPLICATE_ITEM_ID,
+    EMPTY_CORPUS
+}
+
+data class CorpusVerification(
+    val corpusId: String,
+    val itemsChecked: Int,
+    val problems: List&lt;Pair&lt;CorpusProblem, String&gt;&gt;
+) {
+    val isClean: Boolean get() = problems.isEmpty()
+}
+</code></pre>
+<hr/>
+<h2>§164 — <code>corpus/CorpusManifest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.corpus
+
+import com.example.armyalfa.photodna.case.ContentDigest
+import com.example.armyalfa.photodna.export.DeterministicJson
+import com.example.armyalfa.photodna.export.JsonValue
+
+/**
+ * Canonical-JSON corpus manifest.
+ *
+ * Layout on disk:
+ *   &lt;corpusRoot&gt;/corpus.json          canonical manifest (this class)
+ *   &lt;corpusRoot&gt;/corpus.json.sha256   64 hex chars, digest of corpus.json bytes
+ *   &lt;corpusRoot&gt;/&lt;item.relativePath&gt;  the files
+ *   &lt;corpusRoot&gt;/&lt;item.maskRelativePath&gt;
+ *
+ * The manifest&#x27;s own digest is stored beside it so that a manifest edited after sealing
+ * (a relabelled item, a dropped hard negative) is detected before any metric is computed.
+ */
+data class CorpusManifest(
+    val identity: CorpusIdentity,
+    val items: List&lt;CorpusItem&gt;
+) {
+    init {
+        val ids = HashSet&lt;String&gt;(items.size * 2)
+        for (it in items) require(ids.add(it.itemId)) { &quot;duplicate itemId &#x27;${it.itemId}&#x27;&quot; }
+    }
+
+    val sourceIds: Set&lt;String&gt; get() = items.mapTo(java.util.TreeSet()) { it.sourceId }
+
+    fun item(itemId: String): CorpusItem? = items.firstOrNull { it.itemId == itemId }
+
+    fun countBy(truth: GroundTruth): Int = items.count { it.truth == truth }
+
+    fun toJson(): JsonValue = JsonValue.obj(
+        &quot;identity&quot; to JsonValue.obj(
+            &quot;corpusId&quot; to JsonValue.str(identity.corpusId),
+            &quot;displayName&quot; to JsonValue.str(identity.displayName),
+            &quot;licenceNote&quot; to JsonValue.str(identity.licenceNote),
+            &quot;sealedAtUtcMillis&quot; to JsonValue.num(identity.sealedAtUtcMillis),
+            &quot;sealedByToolVersion&quot; to JsonValue.str(identity.sealedByToolVersion)
+        ),
+        &quot;items&quot; to JsonValue.arr(items.sortedBy { it.itemId }.map { itemToJson(it) }),
+        &quot;schemaVersion&quot; to JsonValue.num(SCHEMA_VERSION.toLong())
+    )
+
+    fun toCanonicalJson(): String = DeterministicJson.write(toJson())
+
+    fun manifestSha256Hex(): String =
+        ContentDigest.sha256Hex(toCanonicalJson().toByteArray(Charsets.UTF_8))
+
+    private fun itemToJson(i: CorpusItem): JsonValue = JsonValue.obj(
+        &quot;challenge&quot; to JsonValue.str(i.challenge.wireName),
+        &quot;declaredHeight&quot; to JsonValue.num(i.declaredHeight.toLong()),
+        &quot;declaredWidth&quot; to JsonValue.num(i.declaredWidth.toLong()),
+        &quot;family&quot; to JsonValue.str(i.family.wireName),
+        &quot;itemId&quot; to JsonValue.str(i.itemId),
+        &quot;lengthBytes&quot; to JsonValue.num(i.lengthBytes),
+        &quot;maskRelativePath&quot; to (i.maskRelativePath?.let { JsonValue.str(it) } ?: JsonValue.Null),
+        &quot;maskSha256&quot; to (i.maskSha256Hex?.let { JsonValue.str(it) } ?: JsonValue.Null),
+        &quot;relativePath&quot; to JsonValue.str(i.relativePath),
+        &quot;sha256&quot; to JsonValue.str(i.sha256Hex),
+        &quot;sourceId&quot; to JsonValue.str(i.sourceId),
+        &quot;truth&quot; to JsonValue.str(i.truth.wireName)
+    )
+
+    companion object {
+        const val SCHEMA_VERSION: Int = 1
+        const val FILE_NAME: String = &quot;corpus.json&quot;
+        const val DIGEST_FILE_NAME: String = &quot;corpus.json.sha256&quot;
+
+        fun parse(json: String): CorpusManifest? {
+            val root = DeterministicJson.parse(json)?.asObject() ?: return null
+            val schema = root.long(&quot;schemaVersion&quot;) ?: return null
+            if (schema != SCHEMA_VERSION.toLong()) return null
+            val idObj = root.obj(&quot;identity&quot;) ?: return null
+            val identity = try {
+                CorpusIdentity(
+                    corpusId = idObj.str(&quot;corpusId&quot;) ?: return null,
+                    displayName = idObj.str(&quot;displayName&quot;) ?: &quot;&quot;,
+                    licenceNote = idObj.str(&quot;licenceNote&quot;) ?: &quot;&quot;,
+                    sealedAtUtcMillis = idObj.long(&quot;sealedAtUtcMillis&quot;) ?: return null,
+                    sealedByToolVersion = idObj.str(&quot;sealedByToolVersion&quot;) ?: &quot;unknown&quot;
+                )
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            val arr = root.arr(&quot;items&quot;) ?: return null
+            val items = ArrayList&lt;CorpusItem&gt;(arr.items.size)
+            for (v in arr.items) {
+                val o = v.asObject() ?: return null
+                val item = try {
+                    CorpusItem(
+                        itemId = o.str(&quot;itemId&quot;) ?: return null,
+                        sourceId = o.str(&quot;sourceId&quot;) ?: return null,
+                        relativePath = o.str(&quot;relativePath&quot;) ?: return null,
+                        sha256Hex = o.str(&quot;sha256&quot;) ?: return null,
+                        lengthBytes = o.long(&quot;lengthBytes&quot;) ?: return null,
+                        truth = GroundTruth.fromWireName(o.str(&quot;truth&quot;) ?: return null) ?: return null,
+                        family = ManipulationFamily.fromWireName(o.str(&quot;family&quot;) ?: return null) ?: return null,
+                        challenge = ChallengeClass.fromWireName(o.str(&quot;challenge&quot;) ?: &quot;NONE&quot;) ?: return null,
+                        maskRelativePath = o.str(&quot;maskRelativePath&quot;),
+                        maskSha256Hex = o.str(&quot;maskSha256&quot;),
+                        declaredWidth = o.long(&quot;declaredWidth&quot;)?.toInt() ?: return null,
+                        declaredHeight = o.long(&quot;declaredHeight&quot;)?.toInt() ?: return null
+                    )
+                } catch (_: IllegalArgumentException) {
+                    return null
+                }
+                items.add(item)
+            }
+            return try {
+                CorpusManifest(identity, items)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h2>§165 — <code>corpus/CorpusVerifier.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.corpus
+
+import com.example.armyalfa.photodna.case.ContentDigest
+import java.io.File
+
+/**
+ * Verifies a corpus directory against its sealed manifest before any metric is computed.
+ *
+ * Order of checks, each producing a distinct problem code:
+ *  1. corpus.json present and parseable
+ *  2. corpus.json bytes match corpus.json.sha256 (manifest not edited after sealing)
+ *  3. every item file present, length matches, SHA-256 matches
+ *  4. every declared mask present and SHA-256 matches
+ *
+ * All problems are collected, not just the first: an operator fixing a corpus needs the
+ * full list in one pass.
+ */
+object CorpusVerifier {
+
+    data class Loaded(val manifest: CorpusManifest, val verification: CorpusVerification)
+
+    fun load(corpusRoot: File): Loaded? {
+        val manifestFile = File(corpusRoot, CorpusManifest.FILE_NAME)
+        if (!manifestFile.isFile) {
+            return null
+        }
+        val text = try {
+            manifestFile.readText(Charsets.UTF_8)
+        } catch (_: Exception) {
+            return null
+        }
+        val manifest = CorpusManifest.parse(text) ?: return null
+        return Loaded(manifest, verify(corpusRoot, manifest, text))
+    }
+
+    fun verify(corpusRoot: File, manifest: CorpusManifest, manifestText: String): CorpusVerification {
+        val problems = ArrayList&lt;Pair&lt;CorpusProblem, String&gt;&gt;()
+
+        if (manifest.items.isEmpty()) {
+            problems.add(CorpusProblem.EMPTY_CORPUS to &quot;manifest lists zero items&quot;)
+        }
+
+        val digestFile = File(corpusRoot, CorpusManifest.DIGEST_FILE_NAME)
+        if (!digestFile.isFile) {
+            problems.add(CorpusProblem.MANIFEST_DIGEST_MISMATCH to &quot;${CorpusManifest.DIGEST_FILE_NAME} is missing&quot;)
+        } else {
+            val recorded = try {
+                digestFile.readText(Charsets.UTF_8).trim().lowercase()
+            } catch (_: Exception) {
+                &quot;&quot;
+            }
+            val actual = ContentDigest.sha256Hex(manifestText.toByteArray(Charsets.UTF_8))
+            if (recorded.length != 64 || !ContentDigest.constantTimeEqualsHex(recorded, actual)) {
+                problems.add(
+                    CorpusProblem.MANIFEST_DIGEST_MISMATCH to
+                        &quot;recorded=$recorded actual=$actual&quot;
+                )
+            }
+        }
+
+        var checked = 0
+        for (item in manifest.items.sortedBy { it.itemId }) {
+            checked++
+            val f = File(corpusRoot, item.relativePath)
+            if (!f.isFile) {
+                problems.add(CorpusProblem.ITEM_MISSING to &quot;${item.itemId}: ${item.relativePath}&quot;)
+                continue
+            }
+            if (f.length() != item.lengthBytes) {
+                problems.add(
+                    CorpusProblem.ITEM_LENGTH_MISMATCH to
+                        &quot;${item.itemId}: expected ${item.lengthBytes} bytes, found ${f.length()}&quot;
+                )
+                continue
+            }
+            val d = try {
+                ContentDigest.ofFile(f)
+            } catch (e: Exception) {
+                problems.add(CorpusProblem.ITEM_MISSING to &quot;${item.itemId}: unreadable: ${e.message}&quot;)
+                continue
+            }
+            if (!ContentDigest.constantTimeEqualsHex(d.sha256Hex, item.sha256Hex)) {
+                problems.add(
+                    CorpusProblem.ITEM_DIGEST_MISMATCH to
+                        &quot;${item.itemId}: expected ${item.sha256Hex} found ${d.sha256Hex}&quot;
+                )
+            }
+            val maskPath = item.maskRelativePath
+            if (maskPath != null) {
+                val m = File(corpusRoot, maskPath)
+                if (!m.isFile) {
+                    problems.add(CorpusProblem.MASK_MISSING to &quot;${item.itemId}: $maskPath&quot;)
+                } else {
+                    val md = try {
+                        ContentDigest.ofFile(m)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (md == null || !ContentDigest.constantTimeEqualsHex(md.sha256Hex, item.maskSha256Hex ?: &quot;&quot;)) {
+                        problems.add(CorpusProblem.MASK_DIGEST_MISMATCH to &quot;${item.itemId}: $maskPath&quot;)
+                    }
+                }
+            }
+        }
+        return CorpusVerification(manifest.identity.corpusId, checked, problems)
+    }
+
+    /**
+     * Seals a corpus: writes corpus.json and corpus.json.sha256. Used by the operator&#x27;s
+     * corpus-preparation step and by the JUnit suite to build synthetic corpora.
+     */
+    fun seal(corpusRoot: File, manifest: CorpusManifest): Boolean = try {
+        if (!corpusRoot.exists() &amp;&amp; !corpusRoot.mkdirs()) {
+            false
+        } else {
+            val text = manifest.toCanonicalJson()
+            File(corpusRoot, CorpusManifest.FILE_NAME).writeText(text, Charsets.UTF_8)
+            File(corpusRoot, CorpusManifest.DIGEST_FILE_NAME).writeText(
+                ContentDigest.sha256Hex(text.toByteArray(Charsets.UTF_8)) + &quot;\n&quot;,
+                Charsets.UTF_8
+            )
+            true
+        }
+    } catch (_: Exception) {
+        false
+    }
+}
+</code></pre>
+<hr/>
+<h2>§166 — <code>mask/GroundTruthMask.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.mask
+
+/**
+ * Binary ground-truth mask at the corpus item&#x27;s declared geometry, plus the geometry
+ * normalizer that maps it onto whatever grid an engine actually evaluated.
+ *
+ * Engines emit localized findings on a tile grid (Part 2 TiledRegionScanner) or as
+ * pixel rectangles (LocalizedAnomalyRegion). Masks are pixel-resolution PNGs. The two
+ * are reconciled by rasterising the mask onto the engine&#x27;s grid with an explicit
+ * coverage threshold: a tile is &quot;truly manipulated&quot; when at least [tilePositiveFraction]
+ * of its pixels are inside the mask.
+ *
+ * The threshold is a parameter, not a constant, and is recorded in the report, because
+ * tile-level recall depends on it and a reader must be able to reproduce the number.
+ */
+class GroundTruthMask(
+    val width: Int,
+    val height: Int,
+    /** Row-major, one entry per pixel; true = manipulated. */
+    private val bits: BooleanArray
+) {
+    init {
+        require(width &gt; 0 &amp;&amp; height &gt; 0) { &quot;mask dimensions must be positive&quot; }
+        require(bits.size == width * height) { &quot;mask bit count ${bits.size} != $width x $height&quot; }
+    }
+
+    operator fun get(x: Int, y: Int): Boolean = bits[y * width + x]
+
+    val positivePixels: Int by lazy { bits.count { it } }
+
+    val positiveFraction: Double get() = positivePixels.toDouble() / bits.size.toDouble()
+
+    /**
+     * Rasterises onto a tile grid of [cols] x [rows] over an image of [imageWidth] x [imageHeight].
+     * The mask may be at a different resolution from the analysed image (declared vs analysed
+     * dims in the case audit differed by 8x); nearest-neighbour mapping is used and the scale
+     * factors are returned so the report can state them.
+     */
+    fun toTileGrid(
+        cols: Int,
+        rows: Int,
+        imageWidth: Int,
+        imageHeight: Int,
+        tilePositiveFraction: Double
+    ): TileGridTruth {
+        require(cols &gt; 0 &amp;&amp; rows &gt; 0) { &quot;grid must be positive&quot; }
+        require(imageWidth &gt; 0 &amp;&amp; imageHeight &gt; 0) { &quot;image dims must be positive&quot; }
+        require(tilePositiveFraction in 0.0..1.0) { &quot;tilePositiveFraction out of range&quot; }
+
+        val sx = width.toDouble() / imageWidth.toDouble()
+        val sy = height.toDouble() / imageHeight.toDouble()
+        val truth = BooleanArray(cols * rows)
+        val fractions = DoubleArray(cols * rows)
+
+        for (ty in 0 until rows) {
+            val y0 = (ty.toLong() * imageHeight / rows).toInt()
+            val y1 = ((ty + 1).toLong() * imageHeight / rows).toInt().coerceAtLeast(y0 + 1)
+            for (tx in 0 until cols) {
+                val x0 = (tx.toLong() * imageWidth / cols).toInt()
+                val x1 = ((tx + 1).toLong() * imageWidth / cols).toInt().coerceAtLeast(x0 + 1)
+                var pos = 0
+                var total = 0
+                for (y in y0 until y1) {
+                    val my = (y * sy).toInt().coerceIn(0, height - 1)
+                    for (x in x0 until x1) {
+                        val mx = (x * sx).toInt().coerceIn(0, width - 1)
+                        total++
+                        if (bits[my * width + mx]) pos++
+                    }
+                }
+                val frac = if (total == 0) 0.0 else pos.toDouble() / total.toDouble()
+                val idx = ty * cols + tx
+                fractions[idx] = frac
+                truth[idx] = frac &gt;= tilePositiveFraction &amp;&amp; pos &gt; 0
+            }
+        }
+        return TileGridTruth(cols, rows, truth, fractions, sx, sy, tilePositiveFraction)
+    }
+
+    companion object {
+        fun ofRectangle(width: Int, height: Int, x: Int, y: Int, w: Int, h: Int): GroundTruthMask {
+            val bits = BooleanArray(width * height)
+            for (yy in y.coerceAtLeast(0) until (y + h).coerceAtMost(height)) {
+                for (xx in x.coerceAtLeast(0) until (x + w).coerceAtMost(width)) {
+                    bits[yy * width + xx] = true
+                }
+            }
+            return GroundTruthMask(width, height, bits)
+        }
+
+        fun empty(width: Int, height: Int): GroundTruthMask =
+            GroundTruthMask(width, height, BooleanArray(width * height))
+    }
+}
+
+class TileGridTruth(
+    val cols: Int,
+    val rows: Int,
+    private val truth: BooleanArray,
+    private val fractions: DoubleArray,
+    val scaleX: Double,
+    val scaleY: Double,
+    val tilePositiveFraction: Double
+) {
+    val size: Int get() = truth.size
+    fun isPositive(index: Int): Boolean = truth[index]
+    fun isPositive(tx: Int, ty: Int): Boolean = truth[ty * cols + tx]
+    fun positiveFraction(index: Int): Double = fractions[index]
+    val positiveTiles: Int get() = truth.count { it }
+}
+</code></pre>
+<hr/>
+<h2>§167 — <code>mask/PngMaskReader.kt</code></h2>
+<p>A minimal, pure-JVM PNG decoder restricted to what ground-truth masks need: 8-bit greyscale, greyscale+alpha, RGB, RGBA and 1/8-bit palette, non-interlaced, with all five filter types. Interlaced PNGs and 16-bit depths are rejected with a typed error rather than mis-decoded. Inflate uses <code>java.util.zip.Inflater</code>, which is part of the JDK and the Android runtime.</p>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.mask
+
+import java.io.ByteArrayOutputStream
+import java.util.zip.CRC32
+import java.util.zip.Inflater
+
+class PngMaskException(message: String) : Exception(message)
+
+/**
+ * Reads a ground-truth mask PNG into a GroundTruthMask.
+ *
+ * Pixel to bit rule: a pixel is manipulated when its luminance (or palette index mapped
+ * through PLTE to luminance) is &gt;= [threshold] on a 0..255 scale. CASIA v2 and CoMoFoD
+ * masks are white-on-black, so the default threshold of 128 is correct for both; the
+ * threshold is still a parameter and is recorded by the caller.
+ *
+ * Supported: colour types 0 (grey), 2 (RGB), 3 (palette), 4 (grey+alpha), 6 (RGBA);
+ * bit depth 8 for all, plus 1/2/4 for grey and palette. Interlace 0 only.
+ * CRC of every chunk is verified: a corrupted mask must not silently decode.
+ */
+object PngMaskReader {
+
+    private val SIGNATURE = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+    )
+
+    fun read(bytes: ByteArray, threshold: Int = 128): GroundTruthMask {
+        require(threshold in 0..255) { &quot;threshold must be 0..255&quot; }
+        if (bytes.size &lt; 8 || !bytes.copyOfRange(0, 8).contentEquals(SIGNATURE)) {
+            throw PngMaskException(&quot;not a PNG: bad signature&quot;)
+        }
+
+        var pos = 8
+        var width = 0
+        var height = 0
+        var bitDepth = 0
+        var colourType = 0
+        var interlace = 0
+        var palette: ByteArray? = null
+        val idat = ByteArrayOutputStream()
+        var sawIhdr = false
+        var sawIend = false
+
+        while (pos + 8 &lt;= bytes.size &amp;&amp; !sawIend) {
+            val length = readInt(bytes, pos)
+            if (length &lt; 0 || pos + 12 + length &gt; bytes.size) throw PngMaskException(&quot;chunk length out of bounds at $pos&quot;)
+            val type = String(bytes, pos + 4, 4, Charsets.US_ASCII)
+            val dataStart = pos + 8
+            val dataEnd = dataStart + length
+            val crcRecorded = readInt(bytes, dataEnd)
+            val crc = CRC32()
+            crc.update(bytes, pos + 4, 4 + length)
+            if (crc.value.toInt() != crcRecorded) throw PngMaskException(&quot;CRC mismatch in chunk $type&quot;)
+
+            when (type) {
+                &quot;IHDR&quot; -&gt; {
+                    if (length != 13) throw PngMaskException(&quot;IHDR length $length&quot;)
+                    width = readInt(bytes, dataStart)
+                    height = readInt(bytes, dataStart + 4)
+                    bitDepth = bytes[dataStart + 8].toInt() and 0xFF
+                    colourType = bytes[dataStart + 9].toInt() and 0xFF
+                    interlace = bytes[dataStart + 12].toInt() and 0xFF
+                    sawIhdr = true
+                    if (width &lt;= 0 || height &lt;= 0) throw PngMaskException(&quot;bad dimensions $width x $height&quot;)
+                    if (width.toLong() * height.toLong() &gt; 64L * 1024L * 1024L) throw PngMaskException(&quot;mask too large&quot;)
+                    if (interlace != 0) throw PngMaskException(&quot;interlaced PNG not supported for masks&quot;)
+                }
+                &quot;PLTE&quot; -&gt; palette = bytes.copyOfRange(dataStart, dataEnd)
+                &quot;IDAT&quot; -&gt; idat.write(bytes, dataStart, length)
+                &quot;IEND&quot; -&gt; sawIend = true
+            }
+            pos = dataEnd + 4
+        }
+        if (!sawIhdr) throw PngMaskException(&quot;IHDR missing&quot;)
+        if (!sawIend) throw PngMaskException(&quot;IEND missing&quot;)
+
+        val channels = when (colourType) {
+            0 -&gt; 1
+            2 -&gt; 3
+            3 -&gt; 1
+            4 -&gt; 2
+            6 -&gt; 4
+            else -&gt; throw PngMaskException(&quot;unsupported colour type $colourType&quot;)
+        }
+        val allowedDepths = when (colourType) {
+            0, 3 -&gt; intArrayOf(1, 2, 4, 8)
+            else -&gt; intArrayOf(8)
+        }
+        if (bitDepth !in allowedDepths) throw PngMaskException(&quot;unsupported bit depth $bitDepth for colour type $colourType&quot;)
+        if (colourType == 3 &amp;&amp; palette == null) throw PngMaskException(&quot;palette image without PLTE&quot;)
+
+        val bitsPerPixel = channels * bitDepth
+        val bytesPerPixel = (bitsPerPixel + 7) / 8
+        val stride = (width.toLong() * bitsPerPixel + 7) / 8
+        if (stride &gt; Int.MAX_VALUE / 2) throw PngMaskException(&quot;stride overflow&quot;)
+        val rowBytes = stride.toInt()
+        val expected = (rowBytes + 1).toLong() * height
+        if (expected &gt; Int.MAX_VALUE) throw PngMaskException(&quot;image data too large&quot;)
+
+        val raw = inflate(idat.toByteArray(), expected.toInt())
+        val unfiltered = unfilter(raw, rowBytes, height, bytesPerPixel)
+
+        val bits = BooleanArray(width * height)
+        for (y in 0 until height) {
+            val rowOff = y * rowBytes
+            for (x in 0 until width) {
+                val lum = when (colourType) {
+                    0 -&gt; sampleGrey(unfiltered, rowOff, x, bitDepth)
+                    3 -&gt; {
+                        val idx = sampleIndex(unfiltered, rowOff, x, bitDepth)
+                        val p = palette!!
+                        if (idx * 3 + 2 &gt;= p.size) throw PngMaskException(&quot;palette index $idx out of range&quot;)
+                        lumOf(p[idx * 3].toInt() and 0xFF, p[idx * 3 + 1].toInt() and 0xFF, p[idx * 3 + 2].toInt() and 0xFF)
+                    }
+                    2 -&gt; {
+                        val o = rowOff + x * 3
+                        lumOf(unfiltered[o].toInt() and 0xFF, unfiltered[o + 1].toInt() and 0xFF, unfiltered[o + 2].toInt() and 0xFF)
+                    }
+                    4 -&gt; unfiltered[rowOff + x * 2].toInt() and 0xFF
+                    6 -&gt; {
+                        val o = rowOff + x * 4
+                        lumOf(unfiltered[o].toInt() and 0xFF, unfiltered[o + 1].toInt() and 0xFF, unfiltered[o + 2].toInt() and 0xFF)
+                    }
+                    else -&gt; throw PngMaskException(&quot;unreachable colour type&quot;)
+                }
+                bits[y * width + x] = lum &gt;= threshold
+            }
+        }
+        return GroundTruthMask(width, height, bits)
+    }
+
+    private fun lumOf(r: Int, g: Int, b: Int): Int = ((299 * r + 587 * g + 114 * b) / 1000)
+
+    private fun sampleGrey(row: ByteArray, rowOff: Int, x: Int, depth: Int): Int {
+        if (depth == 8) return row[rowOff + x].toInt() and 0xFF
+        val v = sampleIndex(row, rowOff, x, depth)
+        val max = (1 shl depth) - 1
+        return v * 255 / max
+    }
+
+    private fun sampleIndex(row: ByteArray, rowOff: Int, x: Int, depth: Int): Int {
+        if (depth == 8) return row[rowOff + x].toInt() and 0xFF
+        val perByte = 8 / depth
+        val b = row[rowOff + x / perByte].toInt() and 0xFF
+        val shift = 8 - depth * (x % perByte + 1)
+        return (b ushr shift) and ((1 shl depth) - 1)
+    }
+
+    private fun inflate(data: ByteArray, expected: Int): ByteArray {
+        val inf = Inflater()
+        inf.setInput(data)
+        val out = ByteArray(expected)
+        var off = 0
+        try {
+            while (off &lt; expected &amp;&amp; !inf.finished()) {
+                val n = inf.inflate(out, off, expected - off)
+                if (n == 0) {
+                    if (inf.needsInput() || inf.needsDictionary()) throw PngMaskException(&quot;truncated IDAT stream&quot;)
+                }
+                off += n
+            }
+        } catch (e: java.util.zip.DataFormatException) {
+            throw PngMaskException(&quot;zlib error: ${e.message}&quot;)
+        } finally {
+            inf.end()
+        }
+        if (off != expected) throw PngMaskException(&quot;inflated $off bytes, expected $expected&quot;)
+        return out
+    }
+
+    private fun unfilter(raw: ByteArray, rowBytes: Int, height: Int, bpp: Int): ByteArray {
+        val out = ByteArray(rowBytes * height)
+        var prevOff = -1
+        for (y in 0 until height) {
+            val filter = raw[y * (rowBytes + 1)].toInt() and 0xFF
+            val inOff = y * (rowBytes + 1) + 1
+            val outOff = y * rowBytes
+            for (i in 0 until rowBytes) {
+                val x = raw[inOff + i].toInt() and 0xFF
+                val a = if (i &gt;= bpp) out[outOff + i - bpp].toInt() and 0xFF else 0
+                val b = if (prevOff &gt;= 0) out[prevOff + i].toInt() and 0xFF else 0
+                val c = if (prevOff &gt;= 0 &amp;&amp; i &gt;= bpp) out[prevOff + i - bpp].toInt() and 0xFF else 0
+                val v = when (filter) {
+                    0 -&gt; x
+                    1 -&gt; x + a
+                    2 -&gt; x + b
+                    3 -&gt; x + ((a + b) ushr 1)
+                    4 -&gt; x + paeth(a, b, c)
+                    else -&gt; throw PngMaskException(&quot;bad filter type $filter on row $y&quot;)
+                }
+                out[outOff + i] = (v and 0xFF).toByte()
+            }
+            prevOff = outOff
+        }
+        return out
+    }
+
+    private fun paeth(a: Int, b: Int, c: Int): Int {
+        val p = a + b - c
+        val pa = kotlin.math.abs(p - a)
+        val pb = kotlin.math.abs(p - b)
+        val pc = kotlin.math.abs(p - c)
+        return if (pa &lt;= pb &amp;&amp; pa &lt;= pc) a else if (pb &lt;= pc) b else c
+    }
+
+    private fun readInt(b: ByteArray, off: Int): Int =
+        ((b[off].toInt() and 0xFF) shl 24) or ((b[off + 1].toInt() and 0xFF) shl 16) or
+            ((b[off + 2].toInt() and 0xFF) shl 8) or (b[off + 3].toInt() and 0xFF)
+
+    // ── writer, used by corpus preparation and by the test suite ─────────────
+
+    /** Encodes an 8-bit greyscale, filter-0, non-interlaced PNG. */
+    fun writeGrey8(width: Int, height: Int, grey: ByteArray): ByteArray {
+        require(grey.size == width * height) { &quot;grey size mismatch&quot; }
+        val raw = ByteArray((width + 1) * height)
+        for (y in 0 until height) {
+            raw[y * (width + 1)] = 0
+            System.arraycopy(grey, y * width, raw, y * (width + 1) + 1, width)
+        }
+        val deflater = java.util.zip.Deflater(9)
+        deflater.setInput(raw)
+        deflater.finish()
+        val comp = ByteArrayOutputStream(raw.size / 2 + 64)
+        val buf = ByteArray(16_384)
+        while (!deflater.finished()) {
+            val n = deflater.deflate(buf)
+            comp.write(buf, 0, n)
+        }
+        deflater.end()
+
+        val out = ByteArrayOutputStream(comp.size() + 64)
+        out.write(SIGNATURE)
+        val ihdr = ByteArray(13)
+        writeInt(ihdr, 0, width)
+        writeInt(ihdr, 4, height)
+        ihdr[8] = 8
+        ihdr[9] = 0
+        ihdr[10] = 0
+        ihdr[11] = 0
+        ihdr[12] = 0
+        writeChunk(out, &quot;IHDR&quot;, ihdr)
+        writeChunk(out, &quot;IDAT&quot;, comp.toByteArray())
+        writeChunk(out, &quot;IEND&quot;, ByteArray(0))
+        return out.toByteArray()
+    }
+
+    private fun writeChunk(out: ByteArrayOutputStream, type: String, data: ByteArray) {
+        val len = ByteArray(4)
+        writeInt(len, 0, data.size)
+        out.write(len)
+        val typeBytes = type.toByteArray(Charsets.US_ASCII)
+        out.write(typeBytes)
+        out.write(data)
+        val crc = CRC32()
+        crc.update(typeBytes)
+        crc.update(data)
+        val crcBytes = ByteArray(4)
+        writeInt(crcBytes, 0, crc.value.toInt())
+        out.write(crcBytes)
+    }
+
+    private fun writeInt(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v ushr 24).toByte()
+        b[off + 1] = (v ushr 16).toByte()
+        b[off + 2] = (v ushr 8).toByte()
+        b[off + 3] = v.toByte()
+    }
+}
+</code></pre>
+<hr/>
+<h2>§168 — <code>folds/StratifiedFolds.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.folds
+
+import com.example.armyalfa.photodna.validation.corpus.CorpusItem
+import com.example.armyalfa.photodna.validation.corpus.GroundTruth
+
+/**
+ * Leakage-safe k-fold assignment.
+ *
+ * Unit of assignment is the SOURCE image, not the file. All variants of one source
+ * (the authentic original, its forged copy, its recompressed copy, its rotated copy)
+ * land in the same fold. A detector therefore never sees a transformed sibling of a
+ * holdout image during calibration.
+ *
+ * Stratification: sources are bucketed by whether they contribute any MANIPULATED item,
+ * each bucket is ordered by a keyed hash of the sourceId (deterministic, not by
+ * insertion order), and dealt round-robin into k folds. Fold sizes differ by at most
+ * one source per bucket.
+ *
+ * Determinism: the same corpus and the same seed always produce the same folds, so a
+ * metric in a report can be reproduced by anyone holding the corpus.
+ */
+data class FoldAssignment(
+    val k: Int,
+    val seed: Long,
+    /** sourceId -&gt; fold index in 0 until k */
+    val foldOfSource: Map&lt;String, Int&gt;
+) {
+    fun foldOf(item: CorpusItem): Int =
+        foldOfSource[item.sourceId] ?: throw IllegalArgumentException(&quot;source &#x27;${item.sourceId}&#x27; not assigned&quot;)
+
+    fun itemsInFold(items: List&lt;CorpusItem&gt;, fold: Int): List&lt;CorpusItem&gt; =
+        items.filter { foldOf(it) == fold }.sortedBy { it.itemId }
+
+    fun itemsNotInFold(items: List&lt;CorpusItem&gt;, fold: Int): List&lt;CorpusItem&gt; =
+        items.filter { foldOf(it) != fold }.sortedBy { it.itemId }
+
+    /** True when any source appears in more than one fold. Always false by construction; tested. */
+    fun hasLeak(items: List&lt;CorpusItem&gt;): Boolean {
+        val seen = HashMap&lt;String, Int&gt;()
+        for (it in items) {
+            val f = foldOf(it)
+            val prev = seen.put(it.sourceId, f)
+            if (prev != null &amp;&amp; prev != f) return true
+        }
+        return false
+    }
+}
+
+object StratifiedFolds {
+
+    fun assign(items: List&lt;CorpusItem&gt;, k: Int, seed: Long): FoldAssignment {
+        require(k &gt;= 2) { &quot;k must be &gt;= 2, was $k&quot; }
+        require(items.isNotEmpty()) { &quot;cannot fold an empty item list&quot; }
+
+        val manipulatedSources = HashSet&lt;String&gt;()
+        val allSources = java.util.TreeSet&lt;String&gt;()
+        for (it in items) {
+            allSources.add(it.sourceId)
+            if (it.truth == GroundTruth.MANIPULATED) manipulatedSources.add(it.sourceId)
+        }
+        require(allSources.size &gt;= k) { &quot;need at least $k distinct sources for $k folds, have ${allSources.size}&quot; }
+
+        val positiveBucket = allSources.filter { it in manipulatedSources }.sortedBy { keyedHash(it, seed) }
+        val negativeBucket = allSources.filter { it !in manipulatedSources }.sortedBy { keyedHash(it, seed) }
+
+        val assignment = HashMap&lt;String, Int&gt;(allSources.size * 2)
+        var cursor = 0
+        for (s in positiveBucket) {
+            assignment[s] = cursor % k
+            cursor++
+        }
+        // Continue the round-robin so negatives fill the folds the positives left shortest.
+        for (s in negativeBucket) {
+            assignment[s] = cursor % k
+            cursor++
+        }
+        return FoldAssignment(k, seed, assignment)
+    }
+
+    /** SplitMix64 over the FNV-1a of the id, keyed by seed. Stable across JVMs. */
+    internal fun keyedHash(id: String, seed: Long): Long {
+        var h = -0x340d631b7bdddcdbL
+        for (ch in id) {
+            h = h xor ch.code.toLong()
+            h *= 0x100000001b3L
+        }
+        var z = h + seed * -0x61c8864680b583ebL
+        z = (z xor (z ushr 30)) * -0x40a7b892e31b1a47L
+        z = (z xor (z ushr 27)) * -0x6b2fb644ecceee15L
+        return z xor (z ushr 31)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§169 — <code>metrics/ForensicMetrics.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.metrics
+
+import com.example.armyalfa.photodna.export.JsonValue
+import kotlin.math.sqrt
+
+/**
+ * Binary classification metrics with explicit undefined states.
+ *
+ * Every ratio here has a zero-denominator case. Precision with no predicted positives,
+ * recall with no actual positives, MCC when any marginal is zero: these are UNDEFINED,
+ * and reporting them as 0.0 or 1.0 would be fabricating a measurement. The sealed
+ * [MetricValue] type forces every consumer to handle the undefined case, and the
+ * release gate fails on an undefined required metric rather than treating it as a number.
+ */
+sealed class MetricValue {
+    data class Defined(val value: Double) : MetricValue() {
+        init {
+            require(value.isFinite()) { &quot;metric value must be finite&quot; }
+        }
+    }
+
+    data class Undefined(val reason: String) : MetricValue()
+
+    val valueOrNull: Double? get() = (this as? Defined)?.value
+    val isDefined: Boolean get() = this is Defined
+
+    fun toJson(): JsonValue = when (this) {
+        is Defined -&gt; JsonValue.real(value)
+        is Undefined -&gt; JsonValue.obj(&quot;undefined&quot; to JsonValue.str(reason))
+    }
+}
+
+/** Integer confusion counts. Immutable; combine with [plus]. */
+data class ConfusionMatrix(
+    val truePositives: Long,
+    val falsePositives: Long,
+    val trueNegatives: Long,
+    val falseNegatives: Long
+) {
+    init {
+        require(truePositives &gt;= 0 &amp;&amp; falsePositives &gt;= 0 &amp;&amp; trueNegatives &gt;= 0 &amp;&amp; falseNegatives &gt;= 0) {
+            &quot;confusion counts must be non-negative&quot;
+        }
+    }
+
+    val total: Long get() = truePositives + falsePositives + trueNegatives + falseNegatives
+    val actualPositives: Long get() = truePositives + falseNegatives
+    val actualNegatives: Long get() = trueNegatives + falsePositives
+    val predictedPositives: Long get() = truePositives + falsePositives
+    val predictedNegatives: Long get() = trueNegatives + falseNegatives
+
+    operator fun plus(o: ConfusionMatrix): ConfusionMatrix = ConfusionMatrix(
+        truePositives + o.truePositives,
+        falsePositives + o.falsePositives,
+        trueNegatives + o.trueNegatives,
+        falseNegatives + o.falseNegatives
+    )
+
+    fun precision(): MetricValue = ratio(truePositives, predictedPositives, &quot;no predicted positives&quot;)
+    fun recall(): MetricValue = ratio(truePositives, actualPositives, &quot;no actual positives&quot;)
+    fun specificity(): MetricValue = ratio(trueNegatives, actualNegatives, &quot;no actual negatives&quot;)
+    fun falsePositiveRate(): MetricValue = ratio(falsePositives, actualNegatives, &quot;no actual negatives&quot;)
+    fun accuracy(): MetricValue = ratio(truePositives + trueNegatives, total, &quot;no samples&quot;)
+
+    fun f1(): MetricValue {
+        val denom = 2 * truePositives + falsePositives + falseNegatives
+        if (denom == 0L) return MetricValue.Undefined(&quot;no positives predicted or actual&quot;)
+        return MetricValue.Defined(2.0 * truePositives / denom.toDouble())
+    }
+
+    /**
+     * Matthews correlation coefficient. Undefined when any marginal is zero: the
+     * product under the root is then zero and the coefficient has no value.
+     */
+    fun matthews(): MetricValue {
+        val tp = truePositives.toDouble()
+        val fp = falsePositives.toDouble()
+        val tn = trueNegatives.toDouble()
+        val fn = falseNegatives.toDouble()
+        val denomSq = (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)
+        if (denomSq &lt;= 0.0) return MetricValue.Undefined(&quot;a marginal total is zero&quot;)
+        return MetricValue.Defined((tp * tn - fp * fn) / sqrt(denomSq))
+    }
+
+    /**
+     * Wilson score interval for a proportion [numerator]/[denominator] at z=1.96.
+     * Used for the reliability interval of recall and specificity in the report.
+     */
+    fun wilsonInterval(numerator: Long, denominator: Long, z: Double = 1.96): Pair&lt;Double, Double&gt;? {
+        if (denominator &lt;= 0L) return null
+        val n = denominator.toDouble()
+        val p = numerator.toDouble() / n
+        val z2 = z * z
+        val centre = (p + z2 / (2 * n)) / (1 + z2 / n)
+        val half = z * sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / (1 + z2 / n)
+        return (centre - half).coerceAtLeast(0.0) to (centre + half).coerceAtMost(1.0)
+    }
+
+    fun toJson(): JsonValue = JsonValue.obj(
+        &quot;accuracy&quot; to accuracy().toJson(),
+        &quot;f1&quot; to f1().toJson(),
+        &quot;falseNegatives&quot; to JsonValue.num(falseNegatives),
+        &quot;falsePositiveRate&quot; to falsePositiveRate().toJson(),
+        &quot;falsePositives&quot; to JsonValue.num(falsePositives),
+        &quot;matthews&quot; to matthews().toJson(),
+        &quot;precision&quot; to precision().toJson(),
+        &quot;recall&quot; to recall().toJson(),
+        &quot;recallInterval95&quot; to intervalJson(wilsonInterval(truePositives, actualPositives)),
+        &quot;specificity&quot; to specificity().toJson(),
+        &quot;specificityInterval95&quot; to intervalJson(wilsonInterval(trueNegatives, actualNegatives)),
+        &quot;trueNegatives&quot; to JsonValue.num(trueNegatives),
+        &quot;truePositives&quot; to JsonValue.num(truePositives)
+    )
+
+    private fun intervalJson(iv: Pair&lt;Double, Double&gt;?): JsonValue =
+        if (iv == null) JsonValue.Null
+        else JsonValue.obj(&quot;low&quot; to JsonValue.real(iv.first), &quot;high&quot; to JsonValue.real(iv.second))
+
+    private fun ratio(num: Long, den: Long, reason: String): MetricValue =
+        if (den == 0L) MetricValue.Undefined(reason) else MetricValue.Defined(num.toDouble() / den.toDouble())
+
+    companion object {
+        val EMPTY = ConfusionMatrix(0, 0, 0, 0)
+
+        fun fromDecisions(truth: BooleanArray, predicted: BooleanArray): ConfusionMatrix {
+            require(truth.size == predicted.size) { &quot;truth and predicted length differ&quot; }
+            var tp = 0L; var fp = 0L; var tn = 0L; var fn = 0L
+            for (i in truth.indices) {
+                when {
+                    truth[i] &amp;&amp; predicted[i] -&gt; tp++
+                    !truth[i] &amp;&amp; predicted[i] -&gt; fp++
+                    !truth[i] &amp;&amp; !predicted[i] -&gt; tn++
+                    else -&gt; fn++
+                }
+            }
+            return ConfusionMatrix(tp, fp, tn, fn)
+        }
+    }
+}
+
+/** One labelled score. Higher score = more &quot;manipulated&quot;. */
+data class ScoredSample(val itemId: String, val score: Double, val isPositive: Boolean) {
+    init {
+        require(score.isFinite()) { &quot;score must be finite for &#x27;$itemId&#x27;&quot; }
+    }
+}
+
+data class RocPoint(val threshold: Double, val falsePositiveRate: Double, val truePositiveRate: Double)
+
+/**
+ * ROC curve and area under it, computed exactly from sorted scores with correct tie
+ * handling (ties advance both TP and FP together, producing a diagonal segment).
+ */
+object RocCurve {
+
+    data class Result(val points: List&lt;RocPoint&gt;, val auc: MetricValue, val positives: Long, val negatives: Long)
+
+    fun compute(samples: List&lt;ScoredSample&gt;): Result {
+        val positives = samples.count { it.isPositive }.toLong()
+        val negatives = samples.size.toLong() - positives
+        if (positives == 0L || negatives == 0L) {
+            return Result(
+                emptyList(),
+                MetricValue.Undefined(if (positives == 0L) &quot;no positive samples&quot; else &quot;no negative samples&quot;),
+                positives,
+                negatives
+            )
+        }
+        val sorted = samples.sortedWith(compareByDescending&lt;ScoredSample&gt; { it.score }.thenBy { it.itemId })
+        val points = ArrayList&lt;RocPoint&gt;(sorted.size + 2)
+        points.add(RocPoint(Double.POSITIVE_INFINITY, 0.0, 0.0))
+        var tp = 0L
+        var fp = 0L
+        var i = 0
+        var auc = 0.0
+        var prevFpr = 0.0
+        var prevTpr = 0.0
+        while (i &lt; sorted.size) {
+            val s = sorted[i].score
+            var j = i
+            while (j &lt; sorted.size &amp;&amp; sorted[j].score == s) {
+                if (sorted[j].isPositive) tp++ else fp++
+                j++
+            }
+            val fpr = fp.toDouble() / negatives
+            val tpr = tp.toDouble() / positives
+            auc += (fpr - prevFpr) * (tpr + prevTpr) / 2.0
+            points.add(RocPoint(s, fpr, tpr))
+            prevFpr = fpr
+            prevTpr = tpr
+            i = j
+        }
+        return Result(points, MetricValue.Defined(auc.coerceIn(0.0, 1.0)), positives, negatives)
+    }
+
+    fun confusionAt(samples: List&lt;ScoredSample&gt;, threshold: Double): ConfusionMatrix {
+        var tp = 0L; var fp = 0L; var tn = 0L; var fn = 0L
+        for (s in samples) {
+            val pred = s.score &gt;= threshold
+            when {
+                s.isPositive &amp;&amp; pred -&gt; tp++
+                !s.isPositive &amp;&amp; pred -&gt; fp++
+                !s.isPositive &amp;&amp; !pred -&gt; tn++
+                else -&gt; fn++
+            }
+        }
+        return ConfusionMatrix(tp, fp, tn, fn)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§170 — <code>calibration/ThresholdCalibrator.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.calibration
+
+import com.example.armyalfa.photodna.export.JsonValue
+import com.example.armyalfa.photodna.validation.corpus.CorpusItem
+import com.example.armyalfa.photodna.validation.folds.FoldAssignment
+import com.example.armyalfa.photodna.validation.metrics.ConfusionMatrix
+import com.example.armyalfa.photodna.validation.metrics.MetricValue
+import com.example.armyalfa.photodna.validation.metrics.RocCurve
+import com.example.armyalfa.photodna.validation.metrics.ScoredSample
+
+/**
+ * Chooses a decision threshold on calibration folds and scores it on the holdout fold,
+ * with the holdout structurally hidden from the chooser.
+ *
+ * Objective: maximum recall subject to a false-positive-rate ceiling. A forensic tool
+ * is judged first on what it falsely accuses, so the FPR ceiling is the hard constraint
+ * and recall is what is optimised under it. When no threshold satisfies the ceiling on
+ * the calibration data, the result is [Outcome.NoFeasibleThreshold], not the least-bad
+ * threshold: shipping a threshold known to over-accuse is not an option this class offers.
+ *
+ * Tie rule: among thresholds with equal recall, the highest threshold (fewest positives)
+ * wins. Deterministic.
+ */
+object ThresholdCalibrator {
+
+    sealed class Outcome {
+        data class Calibrated(
+            val threshold: Double,
+            val calibrationConfusion: ConfusionMatrix,
+            val calibrationSamples: Int
+        ) : Outcome()
+
+        data class NoFeasibleThreshold(val maxFprCeiling: Double, val bestAchievableFpr: Double) : Outcome()
+        data class InsufficientData(val reason: String) : Outcome()
+    }
+
+    fun chooseThreshold(
+        calibrationSamples: List&lt;ScoredSample&gt;,
+        maxFalsePositiveRate: Double,
+        minPositives: Int = 10,
+        minNegatives: Int = 10
+    ): Outcome {
+        require(maxFalsePositiveRate in 0.0..1.0) { &quot;maxFalsePositiveRate out of range&quot; }
+        val pos = calibrationSamples.count { it.isPositive }
+        val neg = calibrationSamples.size - pos
+        if (pos &lt; minPositives) return Outcome.InsufficientData(&quot;only $pos positives, need $minPositives&quot;)
+        if (neg &lt; minNegatives) return Outcome.InsufficientData(&quot;only $neg negatives, need $minNegatives&quot;)
+
+        // Candidate thresholds: every distinct score, plus +infinity (predict nothing).
+        val candidates = java.util.TreeSet&lt;Double&gt;(compareByDescending { it })
+        for (s in calibrationSamples) candidates.add(s.score)
+        candidates.add(Double.POSITIVE_INFINITY)
+
+        var best: Pair&lt;Double, ConfusionMatrix&gt;? = null
+        var bestRecall = -1.0
+        var minFprSeen = 1.0
+        for (t in candidates) {
+            val cm = RocCurve.confusionAt(calibrationSamples, t)
+            val fpr = cm.falsePositiveRate().valueOrNull ?: continue
+            if (fpr &lt; minFprSeen) minFprSeen = fpr
+            if (fpr &gt; maxFalsePositiveRate) continue
+            val recall = cm.recall().valueOrNull ?: continue
+            // Candidates iterate from highest threshold down; strict &#x27;&gt;&#x27; keeps the highest on ties.
+            if (recall &gt; bestRecall) {
+                bestRecall = recall
+                best = t to cm
+            }
+        }
+        val chosen = best ?: return Outcome.NoFeasibleThreshold(maxFalsePositiveRate, minFprSeen)
+        if (chosen.first == Double.POSITIVE_INFINITY) {
+            return Outcome.NoFeasibleThreshold(maxFalsePositiveRate, minFprSeen)
+        }
+        return Outcome.Calibrated(chosen.first, chosen.second, calibrationSamples.size)
+    }
+
+    data class FoldResult(
+        val holdoutFold: Int,
+        val outcome: Outcome,
+        val holdoutConfusion: ConfusionMatrix?,
+        val holdoutAuc: MetricValue
+    )
+
+    data class CrossValidation(
+        val k: Int,
+        val maxFalsePositiveRate: Double,
+        val folds: List&lt;FoldResult&gt;,
+        /** Pooled holdout confusion across all folds, each scored with its own calibrated threshold. */
+        val pooledHoldout: ConfusionMatrix,
+        val foldsCalibrated: Int
+    ) {
+        fun toJson(): JsonValue = JsonValue.obj(
+            &quot;folds&quot; to JsonValue.arr(folds.map { f -&gt;
+                JsonValue.obj(
+                    &quot;holdoutAuc&quot; to f.holdoutAuc.toJson(),
+                    &quot;holdoutConfusion&quot; to (f.holdoutConfusion?.toJson() ?: JsonValue.Null),
+                    &quot;holdoutFold&quot; to JsonValue.num(f.holdoutFold.toLong()),
+                    &quot;outcome&quot; to outcomeJson(f.outcome)
+                )
+            }),
+            &quot;foldsCalibrated&quot; to JsonValue.num(foldsCalibrated.toLong()),
+            &quot;k&quot; to JsonValue.num(k.toLong()),
+            &quot;maxFalsePositiveRate&quot; to JsonValue.real(maxFalsePositiveRate),
+            &quot;pooledHoldout&quot; to pooledHoldout.toJson()
+        )
+
+        private fun outcomeJson(o: Outcome): JsonValue = when (o) {
+            is Outcome.Calibrated -&gt; JsonValue.obj(
+                &quot;calibrationSamples&quot; to JsonValue.num(o.calibrationSamples.toLong()),
+                &quot;state&quot; to JsonValue.str(&quot;CALIBRATED&quot;),
+                &quot;threshold&quot; to JsonValue.real(o.threshold)
+            )
+            is Outcome.NoFeasibleThreshold -&gt; JsonValue.obj(
+                &quot;bestAchievableFpr&quot; to JsonValue.real(o.bestAchievableFpr),
+                &quot;state&quot; to JsonValue.str(&quot;NO_FEASIBLE_THRESHOLD&quot;)
+            )
+            is Outcome.InsufficientData -&gt; JsonValue.obj(
+                &quot;reason&quot; to JsonValue.str(o.reason),
+                &quot;state&quot; to JsonValue.str(&quot;INSUFFICIENT_DATA&quot;)
+            )
+        }
+    }
+
+    /**
+     * Full k-fold cross-validation. [scoreOf] maps an item to the engine&#x27;s score; it is
+     * called for every item exactly once and the holdout fold&#x27;s scores are never passed
+     * to [chooseThreshold]. That is enforced by construction: the calibration list is
+     * built from [FoldAssignment.itemsNotInFold].
+     */
+    fun crossValidate(
+        items: List&lt;CorpusItem&gt;,
+        folds: FoldAssignment,
+        maxFalsePositiveRate: Double,
+        scoreOf: (CorpusItem) -&gt; Double
+    ): CrossValidation {
+        val scored = HashMap&lt;String, ScoredSample&gt;(items.size * 2)
+        for (it in items) {
+            scored[it.itemId] = ScoredSample(
+                it.itemId,
+                scoreOf(it),
+                it.truth == com.example.armyalfa.photodna.validation.corpus.GroundTruth.MANIPULATED
+            )
+        }
+        val results = ArrayList&lt;FoldResult&gt;(folds.k)
+        var pooled = ConfusionMatrix.EMPTY
+        var calibrated = 0
+        for (f in 0 until folds.k) {
+            val calib = folds.itemsNotInFold(items, f).map { scored.getValue(it.itemId) }
+            val hold = folds.itemsInFold(items, f).map { scored.getValue(it.itemId) }
+            val outcome = chooseThreshold(calib, maxFalsePositiveRate)
+            val holdCm = (outcome as? Outcome.Calibrated)?.let { RocCurve.confusionAt(hold, it.threshold) }
+            if (holdCm != null) {
+                pooled += holdCm
+                calibrated++
+            }
+            results.add(FoldResult(f, outcome, holdCm, RocCurve.compute(hold).auc))
+        }
+        return CrossValidation(folds.k, maxFalsePositiveRate, results, pooled, calibrated)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§171 — <code>stress/StressMatrix.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.stress
+
+import com.example.armyalfa.photodna.export.JsonValue
+import com.example.armyalfa.photodna.validation.corpus.ChallengeClass
+import com.example.armyalfa.photodna.validation.metrics.ConfusionMatrix
+
+/**
+ * Post-processing stress axes and the per-cell result grid.
+ *
+ * Each [StressCondition] is one transformation the operator applied to a corpus to make
+ * a derived corpus (a Q=70 recompressed copy, a 0.5x resize, a 3-degree rotation). The
+ * derived corpus has its own manifest and its own digests; the stress matrix records,
+ * per engine, the confusion matrix on each derived corpus and the delta from baseline.
+ *
+ * Nothing here applies the transformation. Applying it inside the harness would mean
+ * re-encoding JPEGs on the fly, which produces different bytes on different devices
+ * and makes the number unreproducible. Transformations are applied once, offline,
+ * and sealed.
+ */
+enum class StressAxis(val wireName: String) {
+    JPEG_QUALITY(&quot;JPEG_QUALITY&quot;),
+    RESIZE(&quot;RESIZE&quot;),
+    ROTATION(&quot;ROTATION&quot;),
+    GAUSSIAN_BLUR(&quot;GAUSSIAN_BLUR&quot;),
+    SOCIAL_RECOMPRESS(&quot;SOCIAL_RECOMPRESS&quot;),
+    NONE(&quot;NONE&quot;);
+
+    companion object {
+        fun fromWireName(name: String): StressAxis? = values().firstOrNull { it.wireName == name }
+    }
+}
+
+data class StressCondition(val axis: StressAxis, val parameter: String) {
+    val key: String get() = &quot;${axis.wireName}:$parameter&quot;
+
+    companion object {
+        val BASELINE = StressCondition(StressAxis.NONE, &quot;baseline&quot;)
+
+        /** The canonical matrix the release gate expects. */
+        val STANDARD: List&lt;StressCondition&gt; = listOf(
+            BASELINE,
+            StressCondition(StressAxis.JPEG_QUALITY, &quot;q95&quot;),
+            StressCondition(StressAxis.JPEG_QUALITY, &quot;q85&quot;),
+            StressCondition(StressAxis.JPEG_QUALITY, &quot;q70&quot;),
+            StressCondition(StressAxis.JPEG_QUALITY, &quot;q50&quot;),
+            StressCondition(StressAxis.RESIZE, &quot;x0.75&quot;),
+            StressCondition(StressAxis.RESIZE, &quot;x0.50&quot;),
+            StressCondition(StressAxis.RESIZE, &quot;x1.50&quot;),
+            StressCondition(StressAxis.ROTATION, &quot;deg3&quot;),
+            StressCondition(StressAxis.ROTATION, &quot;deg15&quot;),
+            StressCondition(StressAxis.ROTATION, &quot;deg90&quot;),
+            StressCondition(StressAxis.GAUSSIAN_BLUR, &quot;sigma0.8&quot;),
+            StressCondition(StressAxis.GAUSSIAN_BLUR, &quot;sigma1.5&quot;),
+            StressCondition(StressAxis.SOCIAL_RECOMPRESS, &quot;profileA&quot;),
+            StressCondition(StressAxis.SOCIAL_RECOMPRESS, &quot;profileB&quot;)
+        )
+    }
+}
+
+data class StressCell(
+    val engineId: String,
+    val condition: StressCondition,
+    val corpusId: String,
+    val corpusManifestSha256: String,
+    val confusion: ConfusionMatrix
+)
+
+/** False-positive counts on authentic hard negatives, per challenge class. */
+data class ChallengeCell(
+    val engineId: String,
+    val challenge: ChallengeClass,
+    val authenticItems: Long,
+    val falsePositives: Long
+) {
+    fun falsePositiveRate(): Double? = if (authenticItems == 0L) null else falsePositives.toDouble() / authenticItems
+}
+
+class StressMatrix(
+    val cells: List&lt;StressCell&gt;,
+    val challengeCells: List&lt;ChallengeCell&gt;
+) {
+    fun cell(engineId: String, condition: StressCondition): StressCell? =
+        cells.firstOrNull { it.engineId == engineId &amp;&amp; it.condition == condition }
+
+    fun engines(): List&lt;String&gt; = cells.mapTo(java.util.TreeSet()) { it.engineId }.toList()
+
+    /**
+     * Recall drop from baseline for one engine under one condition.
+     * Null when either side is undefined or missing: a drop you cannot compute is not zero.
+     */
+    fun recallDrop(engineId: String, condition: StressCondition): Double? {
+        val base = cell(engineId, StressCondition.BASELINE)?.confusion?.recall()?.valueOrNull ?: return null
+        val under = cell(engineId, condition)?.confusion?.recall()?.valueOrNull ?: return null
+        return base - under
+    }
+
+    fun toJson(): JsonValue = JsonValue.obj(
+        &quot;cells&quot; to JsonValue.arr(
+            cells.sortedWith(compareBy({ it.engineId }, { it.condition.key })).map { c -&gt;
+                JsonValue.obj(
+                    &quot;condition&quot; to JsonValue.str(c.condition.key),
+                    &quot;confusion&quot; to c.confusion.toJson(),
+                    &quot;corpusId&quot; to JsonValue.str(c.corpusId),
+                    &quot;corpusManifestSha256&quot; to JsonValue.str(c.corpusManifestSha256),
+                    &quot;engineId&quot; to JsonValue.str(c.engineId)
+                )
+            }
+        ),
+        &quot;challenge&quot; to JsonValue.arr(
+            challengeCells.sortedWith(compareBy({ it.engineId }, { it.challenge.wireName })).map { c -&gt;
+                JsonValue.obj(
+                    &quot;authenticItems&quot; to JsonValue.num(c.authenticItems),
+                    &quot;challenge&quot; to JsonValue.str(c.challenge.wireName),
+                    &quot;engineId&quot; to JsonValue.str(c.engineId),
+                    &quot;falsePositiveRate&quot; to (c.falsePositiveRate()?.let { JsonValue.real(it) } ?: JsonValue.Null),
+                    &quot;falsePositives&quot; to JsonValue.num(c.falsePositives)
+                )
+            }
+        )
+    )
+}
+
+/**
+ * Runtime and memory measurement record. The harness does not measure these itself on
+ * the JVM (JVM numbers would be meaningless for an Android release); the Android
+ * benchmark runner fills them in and this record carries them into the gate.
+ */
+data class BenchmarkRecord(
+    val engineId: String,
+    val deviceClass: String,
+    val apiLevel: Int,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val wallMillis: Long,
+    val peakHeapBytes: Long,
+    val coverageFraction: Double,
+    val nativeScale: Boolean
+) {
+    init {
+        require(apiLevel &gt;= 26) { &quot;apiLevel below minSdk&quot; }
+        require(wallMillis &gt;= 0L &amp;&amp; peakHeapBytes &gt;= 0L) { &quot;benchmark values must be non-negative&quot; }
+        require(coverageFraction in 0.0..1.0) { &quot;coverageFraction out of range&quot; }
+    }
+
+    fun toJson(): JsonValue = JsonValue.obj(
+        &quot;apiLevel&quot; to JsonValue.num(apiLevel.toLong()),
+        &quot;coverageFraction&quot; to JsonValue.real(coverageFraction),
+        &quot;deviceClass&quot; to JsonValue.str(deviceClass),
+        &quot;engineId&quot; to JsonValue.str(engineId),
+        &quot;imageHeight&quot; to JsonValue.num(imageHeight.toLong()),
+        &quot;imageWidth&quot; to JsonValue.num(imageWidth.toLong()),
+        &quot;nativeScale&quot; to JsonValue.bool(nativeScale),
+        &quot;peakHeapBytes&quot; to JsonValue.num(peakHeapBytes),
+        &quot;wallMillis&quot; to JsonValue.num(wallMillis)
+    )
+}
+</code></pre>
+<hr/>
+<h2>§172 — <code>gate/ReleaseGate.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.gate
+
+import com.example.armyalfa.photodna.case.ContentDigest
+import com.example.armyalfa.photodna.export.DeterministicJson
+import com.example.armyalfa.photodna.export.JsonValue
+import com.example.armyalfa.photodna.validation.calibration.ThresholdCalibrator
+import com.example.armyalfa.photodna.validation.corpus.CorpusVerification
+import com.example.armyalfa.photodna.validation.metrics.MetricValue
+import com.example.armyalfa.photodna.validation.stress.BenchmarkRecord
+import com.example.armyalfa.photodna.validation.stress.StressCondition
+import com.example.armyalfa.photodna.validation.stress.StressMatrix
+
+/**
+ * Fail-closed release gate.
+ *
+ * Default verdict is BLOCKED. PASSED requires every check below to hold. Each failed
+ * check is a named [BlockReason] with the exact numbers, so the report explains itself.
+ *
+ * D24 closure lives here as [AnomalyReconciliation]: every evaluated report must have
+ * anomalyCount == anomalies.size. A single mismatch anywhere blocks the release, because
+ * it proves two code paths disagree about what was found.
+ */
+enum class GateVerdict { PASSED, BLOCKED }
+
+enum class BlockCode {
+    CORPUS_MISSING,
+    CORPUS_DIGEST_MISMATCH,
+    CORPUS_PROBLEMS,
+    METRIC_UNDEFINED,
+    METRIC_BELOW_FLOOR,
+    FPR_ABOVE_CEILING,
+    CHALLENGE_FPR_ABOVE_CEILING,
+    FOLD_NOT_CALIBRATED,
+    STRESS_CELL_MISSING,
+    STRESS_RECALL_DROP_EXCEEDED,
+    BENCHMARK_MISSING,
+    BENCHMARK_WALL_EXCEEDED,
+    BENCHMARK_HEAP_EXCEEDED,
+    BENCHMARK_COVERAGE_BELOW_FLOOR,
+    REGRESSION_EXCEEDED,
+    ANOMALY_RECONCILIATION_FAILED
+}
+
+data class BlockReason(val code: BlockCode, val subject: String, val detail: String)
+
+/** Per-engine floor/ceiling policy. Values are policy, chosen by the operator and recorded. */
+data class EnginePolicy(
+    val engineId: String,
+    val minRecall: Double,
+    val maxFalsePositiveRate: Double,
+    val minMatthews: Double,
+    val minAuc: Double,
+    val maxChallengeFalsePositiveRate: Double,
+    val maxStressRecallDrop: Double,
+    val requiredStressConditions: List&lt;StressCondition&gt;,
+    val maxWallMillisByApi: Map&lt;Int, Long&gt;,
+    val maxPeakHeapBytes: Long,
+    val minCoverageFraction: Double,
+    /** Allowed drop in pooled recall versus the previously sealed release. */
+    val maxRecallRegression: Double
+) {
+    init {
+        require(engineId.isNotBlank())
+        require(minRecall in 0.0..1.0 &amp;&amp; maxFalsePositiveRate in 0.0..1.0 &amp;&amp; minAuc in 0.0..1.0)
+        require(minMatthews in -1.0..1.0)
+        require(maxChallengeFalsePositiveRate in 0.0..1.0 &amp;&amp; maxStressRecallDrop in 0.0..1.0)
+        require(minCoverageFraction in 0.0..1.0 &amp;&amp; maxRecallRegression in 0.0..1.0)
+    }
+}
+
+/** The D24 invariant, checked per evaluated report. */
+data class AnomalyReconciliation(
+    val reportId: String,
+    val declaredAnomalyCount: Int,
+    val actualAnomalyArraySize: Int
+) {
+    val isConsistent: Boolean get() = declaredAnomalyCount == actualAnomalyArraySize
+}
+
+data class EngineEvidence(
+    val engineId: String,
+    val crossValidation: ThresholdCalibrator.CrossValidation?,
+    val stress: StressMatrix?,
+    val benchmarks: List&lt;BenchmarkRecord&gt;,
+    /** Pooled recall from the previously sealed release, or null for a first release. */
+    val previousPooledRecall: Double?
+)
+
+data class ReleaseGateInput(
+    val analyzerVersion: String,
+    val corpora: Map&lt;String, CorpusVerification?&gt;,
+    val requiredCorpusIds: List&lt;String&gt;,
+    val policies: List&lt;EnginePolicy&gt;,
+    val evidence: Map&lt;String, EngineEvidence&gt;,
+    val reconciliations: List&lt;AnomalyReconciliation&gt;,
+    val requiredApiLevels: List&lt;Int&gt;
+)
+
+data class ReleaseGateReport(
+    val analyzerVersion: String,
+    val verdict: GateVerdict,
+    val reasons: List&lt;BlockReason&gt;,
+    val bodyJson: String,
+    val reportSha256Hex: String
+)
+
+object ReleaseGate {
+
+    fun evaluate(input: ReleaseGateInput): ReleaseGateReport {
+        val reasons = ArrayList&lt;BlockReason&gt;()
+
+        // 1. corpora
+        for (id in input.requiredCorpusIds.sorted()) {
+            val v = input.corpora[id]
+            if (v == null) {
+                reasons.add(BlockReason(BlockCode.CORPUS_MISSING, id, &quot;required corpus not loaded&quot;))
+                continue
+            }
+            for ((p, d) in v.problems) {
+                val code = when (p) {
+                    com.example.armyalfa.photodna.validation.corpus.CorpusProblem.MANIFEST_DIGEST_MISMATCH,
+                    com.example.armyalfa.photodna.validation.corpus.CorpusProblem.ITEM_DIGEST_MISMATCH,
+                    com.example.armyalfa.photodna.validation.corpus.CorpusProblem.MASK_DIGEST_MISMATCH -&gt; BlockCode.CORPUS_DIGEST_MISMATCH
+                    else -&gt; BlockCode.CORPUS_PROBLEMS
+                }
+                reasons.add(BlockReason(code, id, &quot;$p: $d&quot;))
+            }
+        }
+
+        // 2. per-engine policy
+        for (policy in input.policies.sortedBy { it.engineId }) {
+            val ev = input.evidence[policy.engineId]
+            val cv = ev?.crossValidation
+            if (cv == null) {
+                reasons.add(BlockReason(BlockCode.METRIC_UNDEFINED, policy.engineId, &quot;no cross-validation evidence&quot;))
+            } else {
+                if (cv.foldsCalibrated &lt; cv.k) {
+                    reasons.add(
+                        BlockReason(
+                            BlockCode.FOLD_NOT_CALIBRATED, policy.engineId,
+                            &quot;${cv.k - cv.foldsCalibrated} of ${cv.k} folds produced no feasible threshold&quot;
+                        )
+                    )
+                }
+                checkFloor(reasons, policy.engineId, &quot;recall&quot;, cv.pooledHoldout.recall(), policy.minRecall)
+                checkFloor(reasons, policy.engineId, &quot;matthews&quot;, cv.pooledHoldout.matthews(), policy.minMatthews)
+                checkCeiling(reasons, policy.engineId, &quot;falsePositiveRate&quot;, cv.pooledHoldout.falsePositiveRate(), policy.maxFalsePositiveRate, BlockCode.FPR_ABOVE_CEILING)
+                for (f in cv.folds) {
+                    checkFloor(reasons, policy.engineId, &quot;auc(fold ${f.holdoutFold})&quot;, f.holdoutAuc, policy.minAuc)
+                }
+                val prev = ev.previousPooledRecall
+                val cur = cv.pooledHoldout.recall().valueOrNull
+                if (prev != null &amp;&amp; cur != null &amp;&amp; prev - cur &gt; policy.maxRecallRegression) {
+                    reasons.add(
+                        BlockReason(
+                            BlockCode.REGRESSION_EXCEEDED, policy.engineId,
+                            &quot;pooled recall fell from $prev to $cur, allowed drop ${policy.maxRecallRegression}&quot;
+                        )
+                    )
+                }
+            }
+
+            val stress = ev?.stress
+            if (stress == null) {
+                if (policy.requiredStressConditions.isNotEmpty()) {
+                    reasons.add(BlockReason(BlockCode.STRESS_CELL_MISSING, policy.engineId, &quot;no stress matrix&quot;))
+                }
+            } else {
+                for (cond in policy.requiredStressConditions) {
+                    if (stress.cell(policy.engineId, cond) == null) {
+                        reasons.add(BlockReason(BlockCode.STRESS_CELL_MISSING, policy.engineId, cond.key))
+                        continue
+                    }
+                    if (cond == StressCondition.BASELINE) continue
+                    val drop = stress.recallDrop(policy.engineId, cond)
+                    if (drop == null) {
+                        reasons.add(BlockReason(BlockCode.METRIC_UNDEFINED, policy.engineId, &quot;recall drop undefined for ${cond.key}&quot;))
+                    } else if (drop &gt; policy.maxStressRecallDrop) {
+                        reasons.add(
+                            BlockReason(
+                                BlockCode.STRESS_RECALL_DROP_EXCEEDED, policy.engineId,
+                                &quot;${cond.key}: recall drop $drop &gt; ${policy.maxStressRecallDrop}&quot;
+                            )
+                        )
+                    }
+                }
+                for (c in stress.challengeCells.filter { it.engineId == policy.engineId }) {
+                    val fpr = c.falsePositiveRate() ?: continue
+                    if (fpr &gt; policy.maxChallengeFalsePositiveRate) {
+                        reasons.add(
+                            BlockReason(
+                                BlockCode.CHALLENGE_FPR_ABOVE_CEILING, policy.engineId,
+                                &quot;${c.challenge.wireName}: fpr $fpr &gt; ${policy.maxChallengeFalsePositiveRate} (${c.falsePositives}/${c.authenticItems})&quot;
+                            )
+                        )
+                    }
+                }
+            }
+
+            val benches = ev?.benchmarks ?: emptyList()
+            for (api in input.requiredApiLevels.sorted()) {
+                val b = benches.filter { it.apiLevel == api }
+                if (b.isEmpty()) {
+                    reasons.add(BlockReason(BlockCode.BENCHMARK_MISSING, policy.engineId, &quot;no benchmark for API $api&quot;))
+                    continue
+                }
+                val maxWall = policy.maxWallMillisByApi[api]
+                for (r in b) {
+                    if (maxWall != null &amp;&amp; r.wallMillis &gt; maxWall) {
+                        reasons.add(BlockReason(BlockCode.BENCHMARK_WALL_EXCEEDED, policy.engineId, &quot;API $api ${r.deviceClass}: ${r.wallMillis}ms &gt; ${maxWall}ms&quot;))
+                    }
+                    if (r.peakHeapBytes &gt; policy.maxPeakHeapBytes) {
+                        reasons.add(BlockReason(BlockCode.BENCHMARK_HEAP_EXCEEDED, policy.engineId, &quot;API $api ${r.deviceClass}: ${r.peakHeapBytes} B &gt; ${policy.maxPeakHeapBytes} B&quot;))
+                    }
+                    if (r.coverageFraction &lt; policy.minCoverageFraction) {
+                        reasons.add(BlockReason(BlockCode.BENCHMARK_COVERAGE_BELOW_FLOOR, policy.engineId, &quot;API $api ${r.deviceClass}: coverage ${r.coverageFraction} &lt; ${policy.minCoverageFraction}&quot;))
+                    }
+                }
+            }
+        }
+
+        // 3. D24 anomaly reconciliation
+        for (r in input.reconciliations.sortedBy { it.reportId }) {
+            if (!r.isConsistent) {
+                reasons.add(
+                    BlockReason(
+                        BlockCode.ANOMALY_RECONCILIATION_FAILED, r.reportId,
+                        &quot;declared anomalyCount=${r.declaredAnomalyCount} but anomalies array has ${r.actualAnomalyArraySize} entries&quot;
+                    )
+                )
+            }
+        }
+
+        val verdict = if (reasons.isEmpty()) GateVerdict.PASSED else GateVerdict.BLOCKED
+        val sortedReasons = reasons.sortedWith(compareBy({ it.code.name }, { it.subject }, { it.detail }))
+        val body = buildBody(input, verdict, sortedReasons)
+        val bodyJson = DeterministicJson.write(body)
+        return ReleaseGateReport(
+            analyzerVersion = input.analyzerVersion,
+            verdict = verdict,
+            reasons = sortedReasons,
+            bodyJson = bodyJson,
+            reportSha256Hex = ContentDigest.sha256Hex(bodyJson.toByteArray(Charsets.UTF_8))
+        )
+    }
+
+    private fun checkFloor(reasons: MutableList&lt;BlockReason&gt;, engine: String, name: String, m: MetricValue, floor: Double) {
+        when (m) {
+            is MetricValue.Undefined -&gt; reasons.add(BlockReason(BlockCode.METRIC_UNDEFINED, engine, &quot;$name: ${m.reason}&quot;))
+            is MetricValue.Defined -&gt; if (m.value &lt; floor) {
+                reasons.add(BlockReason(BlockCode.METRIC_BELOW_FLOOR, engine, &quot;$name ${m.value} &lt; $floor&quot;))
+            }
+        }
+    }
+
+    private fun checkCeiling(reasons: MutableList&lt;BlockReason&gt;, engine: String, name: String, m: MetricValue, ceiling: Double, code: BlockCode) {
+        when (m) {
+            is MetricValue.Undefined -&gt; reasons.add(BlockReason(BlockCode.METRIC_UNDEFINED, engine, &quot;$name: ${m.reason}&quot;))
+            is MetricValue.Defined -&gt; if (m.value &gt; ceiling) {
+                reasons.add(BlockReason(code, engine, &quot;$name ${m.value} &gt; $ceiling&quot;))
+            }
+        }
+    }
+
+    private fun buildBody(input: ReleaseGateInput, verdict: GateVerdict, reasons: List&lt;BlockReason&gt;): JsonValue {
+        val corporaJson = input.corpora.entries.sortedBy { it.key }.map { (id, v) -&gt;
+            id to if (v == null) JsonValue.Null else JsonValue.obj(
+                &quot;isClean&quot; to JsonValue.bool(v.isClean),
+                &quot;itemsChecked&quot; to JsonValue.num(v.itemsChecked.toLong()),
+                &quot;problems&quot; to JsonValue.arr(v.problems.map { JsonValue.str(&quot;${it.first}: ${it.second}&quot;) })
+            )
+        }
+        val enginesJson = input.evidence.entries.sortedBy { it.key }.map { (id, ev) -&gt;
+            id to JsonValue.obj(
+                &quot;benchmarks&quot; to JsonValue.arr(ev.benchmarks.sortedWith(compareBy({ it.apiLevel }, { it.deviceClass })).map { it.toJson() }),
+                &quot;crossValidation&quot; to (ev.crossValidation?.toJson() ?: JsonValue.Null),
+                &quot;previousPooledRecall&quot; to (ev.previousPooledRecall?.let { JsonValue.real(it) } ?: JsonValue.Null),
+                &quot;stress&quot; to (ev.stress?.toJson() ?: JsonValue.Null)
+            )
+        }
+        val policiesJson = input.policies.sortedBy { it.engineId }.map { p -&gt;
+            JsonValue.obj(
+                &quot;engineId&quot; to JsonValue.str(p.engineId),
+                &quot;maxChallengeFalsePositiveRate&quot; to JsonValue.real(p.maxChallengeFalsePositiveRate),
+                &quot;maxFalsePositiveRate&quot; to JsonValue.real(p.maxFalsePositiveRate),
+                &quot;maxPeakHeapBytes&quot; to JsonValue.num(p.maxPeakHeapBytes),
+                &quot;maxRecallRegression&quot; to JsonValue.real(p.maxRecallRegression),
+                &quot;maxStressRecallDrop&quot; to JsonValue.real(p.maxStressRecallDrop),
+                &quot;maxWallMillisByApi&quot; to JsonValue.obj(p.maxWallMillisByApi.entries.sortedBy { it.key }.map { it.key.toString() to JsonValue.num(it.value) }),
+                &quot;minAuc&quot; to JsonValue.real(p.minAuc),
+                &quot;minCoverageFraction&quot; to JsonValue.real(p.minCoverageFraction),
+                &quot;minMatthews&quot; to JsonValue.real(p.minMatthews),
+                &quot;minRecall&quot; to JsonValue.real(p.minRecall),
+                &quot;requiredStressConditions&quot; to JsonValue.arr(p.requiredStressConditions.map { JsonValue.str(it.key) })
+            )
+        }
+        return JsonValue.obj(
+            &quot;analyzerVersion&quot; to JsonValue.str(input.analyzerVersion),
+            &quot;anomalyReconciliation&quot; to JsonValue.arr(input.reconciliations.sortedBy { it.reportId }.map {
+                JsonValue.obj(
+                    &quot;actualAnomalyArraySize&quot; to JsonValue.num(it.actualAnomalyArraySize.toLong()),
+                    &quot;declaredAnomalyCount&quot; to JsonValue.num(it.declaredAnomalyCount.toLong()),
+                    &quot;isConsistent&quot; to JsonValue.bool(it.isConsistent),
+                    &quot;reportId&quot; to JsonValue.str(it.reportId)
+                )
+            }),
+            &quot;blockReasons&quot; to JsonValue.arr(reasons.map {
+                JsonValue.obj(
+                    &quot;code&quot; to JsonValue.str(it.code.name),
+                    &quot;detail&quot; to JsonValue.str(it.detail),
+                    &quot;subject&quot; to JsonValue.str(it.subject)
+                )
+            }),
+            &quot;corpora&quot; to JsonValue.obj(corporaJson),
+            &quot;engines&quot; to JsonValue.obj(enginesJson),
+            &quot;policies&quot; to JsonValue.arr(policiesJson),
+            &quot;requiredApiLevels&quot; to JsonValue.arr(input.requiredApiLevels.sorted().map { JsonValue.num(it.toLong()) }),
+            &quot;requiredCorpusIds&quot; to JsonValue.arr(input.requiredCorpusIds.sorted().map { JsonValue.str(it) }),
+            &quot;schemaVersion&quot; to JsonValue.num(SCHEMA_VERSION.toLong()),
+            &quot;verdict&quot; to JsonValue.str(verdict.name)
+        )
+    }
+
+    const val SCHEMA_VERSION: Int = 1
+
+    /** Recomputes the digest of a previously produced report body. */
+    fun verifyReport(bodyJson: String, expectedSha256Hex: String): Boolean =
+        ContentDigest.constantTimeEqualsHex(
+            ContentDigest.sha256Hex(bodyJson.toByteArray(Charsets.UTF_8)),
+            expectedSha256Hex
+        )
+}
+</code></pre>
+<hr/>
+<h2>§173 — <code>corpus/CorpusManifestTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.corpus
+
+import com.example.armyalfa.photodna.case.ContentDigest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class CorpusManifestTest {
+
+    @Rule
+    @JvmField
+    val tmp: TemporaryFolder = TemporaryFolder()
+
+    private fun writeItem(root: File, rel: String, seed: Int, size: Int = 2048): ByteArray {
+        val f = File(root, rel)
+        f.parentFile?.mkdirs()
+        val data = ByteArray(size) { ((it * 31 + seed) and 0xFF).toByte() }
+        f.writeBytes(data)
+        return data
+    }
+
+    private fun buildCorpus(root: File): CorpusManifest {
+        val a = writeItem(root, &quot;auth/a1.jpg&quot;, 1)
+        val m = writeItem(root, &quot;manip/m1.jpg&quot;, 2)
+        val mask = writeItem(root, &quot;masks/m1.png&quot;, 3, 512)
+        val items = listOf(
+            CorpusItem(
+                itemId = &quot;a1&quot;, sourceId = &quot;src-1&quot;, relativePath = &quot;auth/a1.jpg&quot;,
+                sha256Hex = ContentDigest.sha256Hex(a), lengthBytes = a.size.toLong(),
+                truth = GroundTruth.AUTHENTIC, family = ManipulationFamily.NONE,
+                challenge = ChallengeClass.BRICKWORK, maskRelativePath = null, maskSha256Hex = null,
+                declaredWidth = 640, declaredHeight = 480
+            ),
+            CorpusItem(
+                itemId = &quot;m1&quot;, sourceId = &quot;src-1&quot;, relativePath = &quot;manip/m1.jpg&quot;,
+                sha256Hex = ContentDigest.sha256Hex(m), lengthBytes = m.size.toLong(),
+                truth = GroundTruth.MANIPULATED, family = ManipulationFamily.COPY_MOVE,
+                challenge = ChallengeClass.NONE, maskRelativePath = &quot;masks/m1.png&quot;,
+                maskSha256Hex = ContentDigest.sha256Hex(mask),
+                declaredWidth = 640, declaredHeight = 480
+            )
+        )
+        return CorpusManifest(
+            CorpusIdentity(&quot;synthetic-1&quot;, &quot;Synthetic&quot;, &quot;test only&quot;, 1_800_300_000_000L, &quot;4.0.0-full&quot;),
+            items
+        )
+    }
+
+    @Test
+    fun sealed_corpus_verifies_clean() {
+        val root = tmp.newFolder(&quot;c1&quot;)
+        val manifest = buildCorpus(root)
+        assertTrue(CorpusVerifier.seal(root, manifest))
+        val loaded = CorpusVerifier.load(root)
+        assertNotNull(loaded)
+        assertTrue(loaded!!.verification.problems.joinToString(), loaded.verification.isClean)
+        assertEquals(2, loaded.verification.itemsChecked)
+        assertEquals(manifest, loaded.manifest)
+    }
+
+    @Test
+    fun manifest_json_is_canonical_and_round_trips() {
+        val root = tmp.newFolder(&quot;c2&quot;)
+        val manifest = buildCorpus(root)
+        val json = manifest.toCanonicalJson()
+        val parsed = CorpusManifest.parse(json)
+        assertEquals(manifest, parsed)
+        assertEquals(json, parsed!!.toCanonicalJson())
+        assertEquals(manifest.manifestSha256Hex(), parsed.manifestSha256Hex())
+    }
+
+    @Test
+    fun edited_manifest_after_sealing_is_detected() {
+        val root = tmp.newFolder(&quot;c3&quot;)
+        val manifest = buildCorpus(root)
+        CorpusVerifier.seal(root, manifest)
+        val f = File(root, CorpusManifest.FILE_NAME)
+        f.writeText(f.readText().replace(&quot;\&quot;BRICKWORK\&quot;&quot;, &quot;\&quot;TEXTILE\&quot;&quot;), Charsets.UTF_8)
+        val loaded = CorpusVerifier.load(root)!!
+        assertFalse(loaded.verification.isClean)
+        assertTrue(loaded.verification.problems.any { it.first == CorpusProblem.MANIFEST_DIGEST_MISMATCH })
+    }
+
+    @Test
+    fun modified_item_bytes_are_detected_with_item_identity() {
+        val root = tmp.newFolder(&quot;c4&quot;)
+        val manifest = buildCorpus(root)
+        CorpusVerifier.seal(root, manifest)
+        val f = File(root, &quot;manip/m1.jpg&quot;)
+        val b = f.readBytes()
+        b[100] = (b[100].toInt() xor 0x55).toByte()
+        f.writeBytes(b)
+        val v = CorpusVerifier.load(root)!!.verification
+        assertFalse(v.isClean)
+        val p = v.problems.first { it.first == CorpusProblem.ITEM_DIGEST_MISMATCH }
+        assertTrue(p.second.startsWith(&quot;m1:&quot;))
+    }
+
+    @Test
+    fun missing_item_and_missing_mask_are_distinct_problems() {
+        val root = tmp.newFolder(&quot;c5&quot;)
+        val manifest = buildCorpus(root)
+        CorpusVerifier.seal(root, manifest)
+        assertTrue(File(root, &quot;auth/a1.jpg&quot;).delete())
+        assertTrue(File(root, &quot;masks/m1.png&quot;).delete())
+        val v = CorpusVerifier.load(root)!!.verification
+        assertTrue(v.problems.any { it.first == CorpusProblem.ITEM_MISSING &amp;&amp; it.second.startsWith(&quot;a1:&quot;) })
+        assertTrue(v.problems.any { it.first == CorpusProblem.MASK_MISSING &amp;&amp; it.second.startsWith(&quot;m1:&quot;) })
+    }
+
+    @Test
+    fun truncated_item_reports_length_mismatch_before_digest() {
+        val root = tmp.newFolder(&quot;c6&quot;)
+        val manifest = buildCorpus(root)
+        CorpusVerifier.seal(root, manifest)
+        val f = File(root, &quot;auth/a1.jpg&quot;)
+        f.writeBytes(f.readBytes().copyOf(1000))
+        val v = CorpusVerifier.load(root)!!.verification
+        assertTrue(v.problems.any { it.first == CorpusProblem.ITEM_LENGTH_MISMATCH })
+        assertFalse(v.problems.any { it.first == CorpusProblem.ITEM_DIGEST_MISMATCH &amp;&amp; it.second.startsWith(&quot;a1:&quot;) })
+    }
+
+    @Test
+    fun missing_manifest_returns_null_not_empty_corpus() {
+        val root = tmp.newFolder(&quot;c7&quot;)
+        assertEquals(null, CorpusVerifier.load(root))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun authentic_item_with_mask_is_rejected_at_construction() {
+        CorpusItem(
+            itemId = &quot;x&quot;, sourceId = &quot;s&quot;, relativePath = &quot;x.jpg&quot;, sha256Hex = &quot;0&quot;.repeat(64),
+            lengthBytes = 1L, truth = GroundTruth.AUTHENTIC, family = ManipulationFamily.NONE,
+            challenge = ChallengeClass.NONE, maskRelativePath = &quot;m.png&quot;, maskSha256Hex = &quot;0&quot;.repeat(64),
+            declaredWidth = 1, declaredHeight = 1
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun duplicate_item_ids_are_rejected() {
+        val item = CorpusItem(
+            itemId = &quot;dup&quot;, sourceId = &quot;s&quot;, relativePath = &quot;x.jpg&quot;, sha256Hex = &quot;0&quot;.repeat(64),
+            lengthBytes = 1L, truth = GroundTruth.AUTHENTIC, family = ManipulationFamily.NONE,
+            challenge = ChallengeClass.NONE, maskRelativePath = null, maskSha256Hex = null,
+            declaredWidth = 1, declaredHeight = 1
+        )
+        CorpusManifest(
+            CorpusIdentity(&quot;c&quot;, &quot;c&quot;, &quot;&quot;, 1L, &quot;v&quot;),
+            listOf(item, item.copy(relativePath = &quot;y.jpg&quot;))
+        )
+    }
+}
+</code></pre>
+<hr/>
+<h2>§174 — <code>mask/PngMaskReaderTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.mask
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PngMaskReaderTest {
+
+    private fun rectGrey(w: Int, h: Int, x: Int, y: Int, rw: Int, rh: Int): ByteArray {
+        val g = ByteArray(w * h)
+        for (yy in y until y + rh) for (xx in x until x + rw) g[yy * w + xx] = 0xFF.toByte()
+        return g
+    }
+
+    @Test
+    fun grey8_round_trip_reproduces_rectangle_exactly() {
+        val w = 64; val h = 48
+        val png = PngMaskReader.writeGrey8(w, h, rectGrey(w, h, 10, 8, 20, 16))
+        val mask = PngMaskReader.read(png)
+        assertEquals(w, mask.width)
+        assertEquals(h, mask.height)
+        assertEquals(20 * 16, mask.positivePixels)
+        assertTrue(mask[10, 8])
+        assertTrue(mask[29, 23])
+        assertFalse(mask[30, 23])
+        assertFalse(mask[9, 8])
+    }
+
+    @Test
+    fun threshold_is_applied_to_luminance() {
+        val g = ByteArray(16) { if (it &lt; 8) 127 else 128.toByte() }
+        val png = PngMaskReader.writeGrey8(4, 4, g)
+        val m = PngMaskReader.read(png, threshold = 128)
+        assertEquals(8, m.positivePixels)
+        val m2 = PngMaskReader.read(png, threshold = 100)
+        assertEquals(16, m2.positivePixels)
+    }
+
+    @Test(expected = PngMaskException::class)
+    fun corrupted_crc_is_rejected() {
+        val png = PngMaskReader.writeGrey8(8, 8, ByteArray(64))
+        png[png.size - 6] = (png[png.size - 6].toInt() xor 0x01).toByte()
+        PngMaskReader.read(png)
+    }
+
+    @Test(expected = PngMaskException::class)
+    fun non_png_bytes_are_rejected() {
+        PngMaskReader.read(&quot;not a png at all&quot;.toByteArray())
+    }
+
+    @Test(expected = PngMaskException::class)
+    fun truncated_png_is_rejected() {
+        val png = PngMaskReader.writeGrey8(32, 32, ByteArray(1024) { 0x7F })
+        PngMaskReader.read(png.copyOf(png.size - 20))
+    }
+
+    @Test
+    fun tile_grid_rasterisation_respects_positive_fraction() {
+        val mask = GroundTruthMask.ofRectangle(100, 100, 0, 0, 50, 50)
+        val grid = mask.toTileGrid(cols = 2, rows = 2, imageWidth = 100, imageHeight = 100, tilePositiveFraction = 0.5)
+        assertTrue(grid.isPositive(0, 0))
+        assertFalse(grid.isPositive(1, 0))
+        assertFalse(grid.isPositive(0, 1))
+        assertFalse(grid.isPositive(1, 1))
+        assertEquals(1, grid.positiveTiles)
+        assertEquals(1.0, grid.positiveFraction(0), 1e-12)
+    }
+
+    @Test
+    fun partial_tile_below_fraction_is_negative_and_fraction_is_reported() {
+        val mask = GroundTruthMask.ofRectangle(100, 100, 0, 0, 20, 50)
+        val grid = mask.toTileGrid(2, 2, 100, 100, tilePositiveFraction = 0.5)
+        assertFalse(grid.isPositive(0, 0))
+        assertEquals(0.4, grid.positiveFraction(0), 1e-12)
+        val loose = mask.toTileGrid(2, 2, 100, 100, tilePositiveFraction = 0.25)
+        assertTrue(loose.isPositive(0, 0))
+    }
+
+    @Test
+    fun mask_at_different_resolution_from_image_is_scaled_and_scale_is_recorded() {
+        val mask = GroundTruthMask.ofRectangle(800, 800, 0, 0, 400, 400)
+        val grid = mask.toTileGrid(2, 2, imageWidth = 100, imageHeight = 100, tilePositiveFraction = 0.9)
+        assertEquals(8.0, grid.scaleX, 1e-12)
+        assertEquals(8.0, grid.scaleY, 1e-12)
+        assertTrue(grid.isPositive(0, 0))
+        assertEquals(1, grid.positiveTiles)
+    }
+
+    @Test
+    fun empty_mask_yields_no_positive_tiles() {
+        val grid = GroundTruthMask.empty(64, 64).toTileGrid(4, 4, 64, 64, 0.1)
+        assertEquals(0, grid.positiveTiles)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§175 — <code>folds/StratifiedFoldsTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.folds
+
+import com.example.armyalfa.photodna.validation.corpus.ChallengeClass
+import com.example.armyalfa.photodna.validation.corpus.CorpusItem
+import com.example.armyalfa.photodna.validation.corpus.GroundTruth
+import com.example.armyalfa.photodna.validation.corpus.ManipulationFamily
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StratifiedFoldsTest {
+
+    private fun item(id: String, source: String, manipulated: Boolean): CorpusItem = CorpusItem(
+        itemId = id, sourceId = source, relativePath = &quot;$id.jpg&quot;, sha256Hex = &quot;a&quot;.repeat(64),
+        lengthBytes = 10L,
+        truth = if (manipulated) GroundTruth.MANIPULATED else GroundTruth.AUTHENTIC,
+        family = if (manipulated) ManipulationFamily.SPLICE else ManipulationFamily.NONE,
+        challenge = ChallengeClass.NONE, maskRelativePath = null, maskSha256Hex = null,
+        declaredWidth = 10, declaredHeight = 10
+    )
+
+    /** 40 sources; 20 have a forged variant plus a recompressed variant, 20 are authentic only. */
+    private fun corpus(): List&lt;CorpusItem&gt; {
+        val out = ArrayList&lt;CorpusItem&gt;()
+        for (i in 0 until 40) {
+            val s = &quot;src-%03d&quot;.format(i)
+            out.add(item(&quot;$s-orig&quot;, s, false))
+            if (i &lt; 20) {
+                out.add(item(&quot;$s-forged&quot;, s, true))
+                out.add(item(&quot;$s-forged-q70&quot;, s, true))
+                out.add(item(&quot;$s-orig-rot3&quot;, s, false))
+            }
+        }
+        return out
+    }
+
+    @Test
+    fun all_variants_of_one_source_share_a_fold() {
+        val items = corpus()
+        val folds = StratifiedFolds.assign(items, k = 5, seed = 42L)
+        assertFalse(folds.hasLeak(items))
+        for (i in items) {
+            val siblings = items.filter { it.sourceId == i.sourceId }
+            for (s in siblings) assertEquals(folds.foldOf(i), folds.foldOf(s))
+        }
+    }
+
+    @Test
+    fun folds_are_balanced_by_source_and_by_manipulated_source() {
+        val items = corpus()
+        val folds = StratifiedFolds.assign(items, 5, 7L)
+        val sourcesPerFold = IntArray(5)
+        val manipSourcesPerFold = IntArray(5)
+        for (s in items.map { it.sourceId }.toSet()) {
+            val f = folds.foldOfSource.getValue(s)
+            sourcesPerFold[f]++
+            if (items.any { it.sourceId == s &amp;&amp; it.truth == GroundTruth.MANIPULATED }) manipSourcesPerFold[f]++
+        }
+        assertEquals(40, sourcesPerFold.sum())
+        assertTrue(sourcesPerFold.max() - sourcesPerFold.min() &lt;= 1)
+        assertEquals(20, manipSourcesPerFold.sum())
+        assertTrue(manipSourcesPerFold.max() - manipSourcesPerFold.min() &lt;= 1)
+    }
+
+    @Test
+    fun same_seed_is_deterministic_and_different_seed_differs() {
+        val items = corpus()
+        val a = StratifiedFolds.assign(items, 4, 1L)
+        val b = StratifiedFolds.assign(items.shuffled(java.util.Random(99)), 4, 1L)
+        assertEquals(a.foldOfSource, b.foldOfSource)
+        val c = StratifiedFolds.assign(items, 4, 2L)
+        assertFalse(a.foldOfSource == c.foldOfSource)
+    }
+
+    @Test
+    fun holdout_and_calibration_partition_the_corpus() {
+        val items = corpus()
+        val folds = StratifiedFolds.assign(items, 3, 5L)
+        for (f in 0 until 3) {
+            val hold = folds.itemsInFold(items, f)
+            val cal = folds.itemsNotInFold(items, f)
+            assertEquals(items.size, hold.size + cal.size)
+            assertTrue(hold.map { it.itemId }.intersect(cal.map { it.itemId }.toSet()).isEmpty())
+            assertTrue(hold.map { it.sourceId }.intersect(cal.map { it.sourceId }.toSet()).isEmpty())
+        }
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun fewer_sources_than_folds_is_rejected() {
+        StratifiedFolds.assign(listOf(item(&quot;a&quot;, &quot;s1&quot;, false), item(&quot;b&quot;, &quot;s2&quot;, true)), 3, 0L)
+    }
+
+    @Test
+    fun keyed_hash_is_stable() {
+        assertEquals(StratifiedFolds.keyedHash(&quot;src-001&quot;, 42L), StratifiedFolds.keyedHash(&quot;src-001&quot;, 42L))
+        assertFalse(StratifiedFolds.keyedHash(&quot;src-001&quot;, 42L) == StratifiedFolds.keyedHash(&quot;src-002&quot;, 42L))
+    }
+}
+</code></pre>
+<hr/>
+<h2>§176 — <code>metrics/ForensicMetricsTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.metrics
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ForensicMetricsTest {
+
+    private fun defined(m: MetricValue): Double = (m as MetricValue.Defined).value
+
+    @Test
+    fun hand_computed_confusion_metrics() {
+        val cm = ConfusionMatrix(truePositives = 40, falsePositives = 10, trueNegatives = 90, falseNegatives = 20)
+        assertEquals(0.8, defined(cm.precision()), 1e-12)
+        assertEquals(40.0 / 60.0, defined(cm.recall()), 1e-12)
+        assertEquals(0.9, defined(cm.specificity()), 1e-12)
+        assertEquals(0.1, defined(cm.falsePositiveRate()), 1e-12)
+        assertEquals(130.0 / 160.0, defined(cm.accuracy()), 1e-12)
+        assertEquals(80.0 / 110.0, defined(cm.f1()), 1e-12)
+        val mcc = (40.0 * 90.0 - 10.0 * 20.0) / kotlin.math.sqrt(50.0 * 60.0 * 100.0 * 110.0)
+        assertEquals(mcc, defined(cm.matthews()), 1e-12)
+    }
+
+    @Test
+    fun zero_denominators_are_undefined_not_zero() {
+        val noPredPos = ConfusionMatrix(0, 0, 50, 10)
+        assertTrue(noPredPos.precision() is MetricValue.Undefined)
+        assertTrue(noPredPos.matthews() is MetricValue.Undefined)
+        val noActualPos = ConfusionMatrix(0, 5, 50, 0)
+        assertTrue(noActualPos.recall() is MetricValue.Undefined)
+        val noActualNeg = ConfusionMatrix(5, 0, 0, 5)
+        assertTrue(noActualNeg.specificity() is MetricValue.Undefined)
+        assertTrue(noActualNeg.falsePositiveRate() is MetricValue.Undefined)
+        assertTrue(ConfusionMatrix.EMPTY.accuracy() is MetricValue.Undefined)
+        assertTrue(ConfusionMatrix.EMPTY.f1() is MetricValue.Undefined)
+    }
+
+    @Test
+    fun perfect_and_inverted_classifiers_give_mcc_plus_and_minus_one() {
+        assertEquals(1.0, defined(ConfusionMatrix(10, 0, 10, 0).matthews()), 1e-12)
+        assertEquals(-1.0, defined(ConfusionMatrix(0, 10, 0, 10).matthews()), 1e-12)
+    }
+
+    @Test
+    fun confusion_from_decisions_counts_every_cell() {
+        val truth = booleanArrayOf(true, true, false, false, true, false)
+        val pred = booleanArrayOf(true, false, true, false, true, false)
+        val cm = ConfusionMatrix.fromDecisions(truth, pred)
+        assertEquals(ConfusionMatrix(2, 1, 2, 1), cm)
+        assertEquals(6L, cm.total)
+    }
+
+    @Test
+    fun wilson_interval_contains_point_estimate_and_is_clamped() {
+        val cm = ConfusionMatrix(45, 5, 45, 5)
+        val (lo, hi) = cm.wilsonInterval(45, 50)!!
+        assertTrue(lo &lt; 0.9 &amp;&amp; 0.9 &lt; hi)
+        assertTrue(lo &gt;= 0.0 &amp;&amp; hi &lt;= 1.0)
+        val (lo2, hi2) = cm.wilsonInterval(50, 50)!!
+        assertTrue(lo2 &lt; 1.0)
+        assertEquals(1.0, hi2, 1e-12)
+        assertEquals(null, cm.wilsonInterval(0, 0))
+    }
+
+    @Test
+    fun roc_auc_is_one_for_perfect_separation_and_half_for_constant_scores() {
+        val perfect = (0 until 20).map { ScoredSample(&quot;p$it&quot;, 1.0 + it, true) } +
+            (0 until 20).map { ScoredSample(&quot;n$it&quot;, -1.0 - it, false) }
+        assertEquals(1.0, defined(RocCurve.compute(perfect).auc), 1e-12)
+
+        val constant = (0 until 10).map { ScoredSample(&quot;p$it&quot;, 0.5, true) } +
+            (0 until 10).map { ScoredSample(&quot;n$it&quot;, 0.5, false) }
+        assertEquals(0.5, defined(RocCurve.compute(constant).auc), 1e-12)
+    }
+
+    @Test
+    fun roc_auc_equals_mann_whitney_probability() {
+        val rnd = java.util.Random(1234)
+        val samples = ArrayList&lt;ScoredSample&gt;()
+        for (i in 0 until 200) samples.add(ScoredSample(&quot;p$i&quot;, rnd.nextGaussian() + 1.0, true))
+        for (i in 0 until 200) samples.add(ScoredSample(&quot;n$i&quot;, rnd.nextGaussian(), false))
+        val auc = defined(RocCurve.compute(samples).auc)
+        var wins = 0.0
+        val pos = samples.filter { it.isPositive }
+        val neg = samples.filter { !it.isPositive }
+        for (p in pos) for (n in neg) wins += when {
+            p.score &gt; n.score -&gt; 1.0
+            p.score == n.score -&gt; 0.5
+            else -&gt; 0.0
+        }
+        assertEquals(wins / (pos.size * neg.size), auc, 1e-12)
+    }
+
+    @Test
+    fun roc_is_undefined_without_both_classes() {
+        val onlyPos = (0 until 5).map { ScoredSample(&quot;p$it&quot;, it.toDouble(), true) }
+        assertTrue(RocCurve.compute(onlyPos).auc is MetricValue.Undefined)
+        assertTrue(RocCurve.compute(emptyList()).auc is MetricValue.Undefined)
+    }
+
+    @Test
+    fun confusion_at_threshold_uses_greater_or_equal() {
+        val s = listOf(
+            ScoredSample(&quot;a&quot;, 0.5, true), ScoredSample(&quot;b&quot;, 0.49, true),
+            ScoredSample(&quot;c&quot;, 0.5, false), ScoredSample(&quot;d&quot;, 0.1, false)
+        )
+        assertEquals(ConfusionMatrix(1, 1, 1, 1), RocCurve.confusionAt(s, 0.5))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun non_finite_score_is_rejected() {
+        ScoredSample(&quot;x&quot;, Double.NaN, true)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§177 — <code>calibration/ThresholdCalibratorTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.calibration
+
+import com.example.armyalfa.photodna.validation.corpus.ChallengeClass
+import com.example.armyalfa.photodna.validation.corpus.CorpusItem
+import com.example.armyalfa.photodna.validation.corpus.GroundTruth
+import com.example.armyalfa.photodna.validation.corpus.ManipulationFamily
+import com.example.armyalfa.photodna.validation.folds.StratifiedFolds
+import com.example.armyalfa.photodna.validation.metrics.MetricValue
+import com.example.armyalfa.photodna.validation.metrics.ScoredSample
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ThresholdCalibratorTest {
+
+    private fun samples(): List&lt;ScoredSample&gt; {
+        val rnd = java.util.Random(7)
+        val out = ArrayList&lt;ScoredSample&gt;()
+        for (i in 0 until 100) out.add(ScoredSample(&quot;p$i&quot;, 2.0 + rnd.nextGaussian(), true))
+        for (i in 0 until 100) out.add(ScoredSample(&quot;n$i&quot;, rnd.nextGaussian(), false))
+        return out
+    }
+
+    @Test
+    fun chosen_threshold_respects_fpr_ceiling_and_maximises_recall() {
+        val s = samples()
+        val out = ThresholdCalibrator.chooseThreshold(s, maxFalsePositiveRate = 0.05)
+        assertTrue(out is ThresholdCalibrator.Outcome.Calibrated)
+        val c = out as ThresholdCalibrator.Outcome.Calibrated
+        val fpr = (c.calibrationConfusion.falsePositiveRate() as MetricValue.Defined).value
+        assertTrue(fpr &lt;= 0.05)
+        // Any lower distinct threshold must break the ceiling or give no more recall.
+        val lower = s.map { it.score }.filter { it &lt; c.threshold }.maxOrNull()!!
+        val cmLower = com.example.armyalfa.photodna.validation.metrics.RocCurve.confusionAt(s, lower)
+        val fprLower = (cmLower.falsePositiveRate() as MetricValue.Defined).value
+        val recallLower = (cmLower.recall() as MetricValue.Defined).value
+        val recallChosen = (c.calibrationConfusion.recall() as MetricValue.Defined).value
+        assertTrue(fprLower &gt; 0.05 || recallLower &lt;= recallChosen)
+    }
+
+    @Test
+    fun zero_fpr_ceiling_still_yields_a_threshold_when_separable() {
+        val s = (0 until 20).map { ScoredSample(&quot;p$it&quot;, 10.0 + it, true) } +
+            (0 until 20).map { ScoredSample(&quot;n$it&quot;, it.toDouble(), false) }
+        val out = ThresholdCalibrator.chooseThreshold(s, 0.0)
+        val c = out as ThresholdCalibrator.Outcome.Calibrated
+        assertEquals(10.0, c.threshold, 1e-12)
+        assertEquals(1.0, (c.calibrationConfusion.recall() as MetricValue.Defined).value, 1e-12)
+    }
+
+    @Test
+    fun no_feasible_threshold_is_reported_not_approximated() {
+        // Every positive scores below every negative: any threshold that catches a positive catches all negatives.
+        val s = (0 until 20).map { ScoredSample(&quot;p$it&quot;, it.toDouble(), true) } +
+            (0 until 20).map { ScoredSample(&quot;n$it&quot;, 100.0 + it, false) }
+        val out = ThresholdCalibrator.chooseThreshold(s, 0.05)
+        assertTrue(out is ThresholdCalibrator.Outcome.NoFeasibleThreshold)
+    }
+
+    @Test
+    fun insufficient_classes_are_reported() {
+        val s = (0 until 5).map { ScoredSample(&quot;p$it&quot;, 1.0, true) } +
+            (0 until 50).map { ScoredSample(&quot;n$it&quot;, 0.0, false) }
+        val out = ThresholdCalibrator.chooseThreshold(s, 0.1)
+        assertTrue(out is ThresholdCalibrator.Outcome.InsufficientData)
+    }
+
+    private fun item(id: String, source: String, manipulated: Boolean): CorpusItem = CorpusItem(
+        itemId = id, sourceId = source, relativePath = &quot;$id.jpg&quot;, sha256Hex = &quot;b&quot;.repeat(64),
+        lengthBytes = 10L,
+        truth = if (manipulated) GroundTruth.MANIPULATED else GroundTruth.AUTHENTIC,
+        family = if (manipulated) ManipulationFamily.NOISE_INCONSISTENCY else ManipulationFamily.NONE,
+        challenge = ChallengeClass.NONE, maskRelativePath = null, maskSha256Hex = null,
+        declaredWidth = 10, declaredHeight = 10
+    )
+
+    @Test
+    fun cross_validation_never_calibrates_on_the_holdout() {
+        val items = ArrayList&lt;CorpusItem&gt;()
+        for (i in 0 until 60) {
+            items.add(item(&quot;s$i-orig&quot;, &quot;s$i&quot;, false))
+            items.add(item(&quot;s$i-forged&quot;, &quot;s$i&quot;, true))
+        }
+        val folds = StratifiedFolds.assign(items, 4, 3L)
+        val seen = HashMap&lt;String, Int&gt;()
+        val rnd = java.util.Random(11)
+        val scoreCache = HashMap&lt;String, Double&gt;()
+        val cv = ThresholdCalibrator.crossValidate(items, folds, 0.1) { it -&gt;
+            seen[it.itemId] = (seen[it.itemId] ?: 0) + 1
+            scoreCache.getOrPut(it.itemId) {
+                (if (it.truth == GroundTruth.MANIPULATED) 1.5 else 0.0) + rnd.nextGaussian()
+            }
+        }
+        assertTrue(seen.values.all { it == 1 })
+        assertEquals(4, cv.folds.size)
+        assertEquals(4, cv.foldsCalibrated)
+        assertEquals(items.size.toLong(), cv.pooledHoldout.total)
+        for (f in cv.folds) {
+            val c = f.outcome as ThresholdCalibrator.Outcome.Calibrated
+            val holdIds = folds.itemsInFold(items, f.holdoutFold).map { it.itemId }.toSet()
+            val calIds = folds.itemsNotInFold(items, f.holdoutFold).map { it.itemId }.toSet()
+            assertEquals(calIds.size, c.calibrationSamples)
+            assertTrue(holdIds.intersect(calIds).isEmpty())
+        }
+    }
+
+    @Test
+    fun cross_validation_json_is_deterministic() {
+        val items = (0 until 30).flatMap { listOf(item(&quot;s$it-a&quot;, &quot;s$it&quot;, false), item(&quot;s$it-m&quot;, &quot;s$it&quot;, true)) }
+        val folds = StratifiedFolds.assign(items, 3, 9L)
+        val scorer: (CorpusItem) -&gt; Double = { if (it.truth == GroundTruth.MANIPULATED) 1.0 + it.itemId.length else 0.0 }
+        val a = com.example.armyalfa.photodna.export.DeterministicJson.write(
+            ThresholdCalibrator.crossValidate(items, folds, 0.05, scorer).toJson()
+        )
+        val b = com.example.armyalfa.photodna.export.DeterministicJson.write(
+            ThresholdCalibrator.crossValidate(items.reversed(), folds, 0.05, scorer).toJson()
+        )
+        assertEquals(a, b)
+        assertFalse(a.contains(&quot;NaN&quot;))
+    }
+}
+</code></pre>
+<hr/>
+<h2>§178 — <code>stress/StressMatrixTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.stress
+
+import com.example.armyalfa.photodna.export.DeterministicJson
+import com.example.armyalfa.photodna.validation.corpus.ChallengeClass
+import com.example.armyalfa.photodna.validation.metrics.ConfusionMatrix
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StressMatrixTest {
+
+    private fun cell(engine: String, cond: StressCondition, tp: Long, fn: Long) =
+        StressCell(engine, cond, &quot;c-${cond.key}&quot;, &quot;c&quot;.repeat(64), ConfusionMatrix(tp, 2, 90, fn))
+
+    @Test
+    fun recall_drop_is_baseline_minus_condition() {
+        val m = StressMatrix(
+            listOf(
+                cell(&quot;cmfd&quot;, StressCondition.BASELINE, 90, 10),
+                cell(&quot;cmfd&quot;, StressCondition(StressAxis.JPEG_QUALITY, &quot;q70&quot;), 72, 28)
+            ),
+            emptyList()
+        )
+        assertEquals(0.18, m.recallDrop(&quot;cmfd&quot;, StressCondition(StressAxis.JPEG_QUALITY, &quot;q70&quot;))!!, 1e-12)
+    }
+
+    @Test
+    fun missing_or_undefined_cells_give_null_drop_not_zero() {
+        val m = StressMatrix(listOf(cell(&quot;cmfd&quot;, StressCondition.BASELINE, 90, 10)), emptyList())
+        assertNull(m.recallDrop(&quot;cmfd&quot;, StressCondition(StressAxis.RESIZE, &quot;x0.50&quot;)))
+        val undefinedBase = StressMatrix(
+            listOf(
+                StressCell(&quot;x&quot;, StressCondition.BASELINE, &quot;c&quot;, &quot;d&quot;.repeat(64), ConfusionMatrix(0, 0, 10, 0)),
+                cell(&quot;x&quot;, StressCondition(StressAxis.ROTATION, &quot;deg3&quot;), 5, 5)
+            ),
+            emptyList()
+        )
+        assertNull(undefinedBase.recallDrop(&quot;x&quot;, StressCondition(StressAxis.ROTATION, &quot;deg3&quot;)))
+    }
+
+    @Test
+    fun challenge_fpr_is_null_for_empty_class() {
+        assertNull(ChallengeCell(&quot;e&quot;, ChallengeClass.FOLIAGE, 0, 0).falsePositiveRate())
+        assertEquals(0.25, ChallengeCell(&quot;e&quot;, ChallengeClass.BRICKWORK, 40, 10).falsePositiveRate()!!, 1e-12)
+    }
+
+    @Test
+    fun standard_matrix_has_fifteen_conditions_with_unique_keys() {
+        assertEquals(15, StressCondition.STANDARD.size)
+        assertEquals(15, StressCondition.STANDARD.map { it.key }.toSet().size)
+        assertTrue(StressCondition.STANDARD.contains(StressCondition.BASELINE))
+    }
+
+    @Test
+    fun json_is_sorted_and_deterministic_regardless_of_cell_order() {
+        val a = listOf(
+            cell(&quot;noise&quot;, StressCondition(StressAxis.RESIZE, &quot;x0.50&quot;), 1, 1),
+            cell(&quot;cmfd&quot;, StressCondition.BASELINE, 2, 2)
+        )
+        val ja = DeterministicJson.write(StressMatrix(a, emptyList()).toJson())
+        val jb = DeterministicJson.write(StressMatrix(a.reversed(), emptyList()).toJson())
+        assertEquals(ja, jb)
+        assertTrue(ja.indexOf(&quot;\&quot;cmfd\&quot;&quot;) &lt; ja.indexOf(&quot;\&quot;noise\&quot;&quot;))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun benchmark_below_min_sdk_is_rejected() {
+        BenchmarkRecord(&quot;e&quot;, &quot;mid&quot;, 25, 4000, 3000, 100, 100, 1.0, true)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§179 — <code>gate/ReleaseGateTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.validation.gate
+
+import com.example.armyalfa.photodna.validation.calibration.ThresholdCalibrator
+import com.example.armyalfa.photodna.validation.corpus.ChallengeClass
+import com.example.armyalfa.photodna.validation.corpus.CorpusProblem
+import com.example.armyalfa.photodna.validation.corpus.CorpusVerification
+import com.example.armyalfa.photodna.validation.metrics.ConfusionMatrix
+import com.example.armyalfa.photodna.validation.metrics.MetricValue
+import com.example.armyalfa.photodna.validation.stress.BenchmarkRecord
+import com.example.armyalfa.photodna.validation.stress.ChallengeCell
+import com.example.armyalfa.photodna.validation.stress.StressAxis
+import com.example.armyalfa.photodna.validation.stress.StressCell
+import com.example.armyalfa.photodna.validation.stress.StressCondition
+import com.example.armyalfa.photodna.validation.stress.StressMatrix
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ReleaseGateTest {
+
+    private val engine = &quot;cmfd&quot;
+    private val q70 = StressCondition(StressAxis.JPEG_QUALITY, &quot;q70&quot;)
+
+    private fun policy(): EnginePolicy = EnginePolicy(
+        engineId = engine, minRecall = 0.70, maxFalsePositiveRate = 0.05, minMatthews = 0.5, minAuc = 0.85,
+        maxChallengeFalsePositiveRate = 0.10, maxStressRecallDrop = 0.25,
+        requiredStressConditions = listOf(StressCondition.BASELINE, q70),
+        maxWallMillisByApi = mapOf(26 to 20_000L, 30 to 15_000L, 36 to 10_000L),
+        maxPeakHeapBytes = 256L * 1024 * 1024, minCoverageFraction = 0.95, maxRecallRegression = 0.05
+    )
+
+    private fun goodCv(): ThresholdCalibrator.CrossValidation {
+        val cm = ConfusionMatrix(85, 4, 96, 15)
+        val folds = (0 until 3).map {
+            ThresholdCalibrator.FoldResult(
+                it, ThresholdCalibrator.Outcome.Calibrated(0.6, cm, 400), cm, MetricValue.Defined(0.93)
+            )
+        }
+        return ThresholdCalibrator.CrossValidation(3, 0.05, folds, cm + cm + cm, 3)
+    }
+
+    private fun goodStress(): StressMatrix = StressMatrix(
+        listOf(
+            StressCell(engine, StressCondition.BASELINE, &quot;casia-v2&quot;, &quot;a&quot;.repeat(64), ConfusionMatrix(85, 4, 96, 15)),
+            StressCell(engine, q70, &quot;casia-v2-q70&quot;, &quot;b&quot;.repeat(64), ConfusionMatrix(70, 4, 96, 30))
+        ),
+        listOf(ChallengeCell(engine, ChallengeClass.BRICKWORK, 50, 3))
+    )
+
+    private fun goodBenches(): List&lt;BenchmarkRecord&gt; = listOf(26, 30, 36).map {
+        BenchmarkRecord(engine, &quot;mid&quot;, it, 4608, 3456, 8_000, 180L * 1024 * 1024, 1.0, true)
+    }
+
+    private fun goodInput(): ReleaseGateInput = ReleaseGateInput(
+        analyzerVersion = &quot;4.0.0-full&quot;,
+        corpora = mapOf(&quot;casia-v2&quot; to CorpusVerification(&quot;casia-v2&quot;, 1000, emptyList())),
+        requiredCorpusIds = listOf(&quot;casia-v2&quot;),
+        policies = listOf(policy()),
+        evidence = mapOf(engine to EngineEvidence(engine, goodCv(), goodStress(), goodBenches(), 0.83)),
+        reconciliations = listOf(AnomalyReconciliation(&quot;case-A&quot;, 3, 3)),
+        requiredApiLevels = listOf(26, 30, 36)
+    )
+
+    private fun codes(r: ReleaseGateReport) = r.reasons.map { it.code }.toSet()
+
+    @Test
+    fun complete_clean_evidence_passes() {
+        val r = ReleaseGate.evaluate(goodInput())
+        assertEquals(r.reasons.joinToString(), GateVerdict.PASSED, r.verdict)
+        assertTrue(ReleaseGate.verifyReport(r.bodyJson, r.reportSha256Hex))
+    }
+
+    @Test
+    fun missing_required_corpus_blocks() {
+        val r = ReleaseGate.evaluate(goodInput().copy(corpora = emptyMap()))
+        assertEquals(GateVerdict.BLOCKED, r.verdict)
+        assertTrue(codes(r).contains(BlockCode.CORPUS_MISSING))
+    }
+
+    @Test
+    fun corpus_digest_problem_blocks_with_digest_code() {
+        val v = CorpusVerification(&quot;casia-v2&quot;, 1000, listOf(CorpusProblem.ITEM_DIGEST_MISMATCH to &quot;m17: bytes differ&quot;))
+        val r = ReleaseGate.evaluate(goodInput().copy(corpora = mapOf(&quot;casia-v2&quot; to v)))
+        assertTrue(codes(r).contains(BlockCode.CORPUS_DIGEST_MISMATCH))
+    }
+
+    @Test
+    fun undefined_required_metric_blocks_instead_of_reading_as_zero() {
+        val cm = ConfusionMatrix(0, 0, 300, 0)
+        val cv = goodCv().copy(pooledHoldout = cm)
+        val ev = goodInput().evidence.getValue(engine).copy(crossValidation = cv)
+        val r = ReleaseGate.evaluate(goodInput().copy(evidence = mapOf(engine to ev)))
+        assertTrue(codes(r).contains(BlockCode.METRIC_UNDEFINED))
+    }
+
+    @Test
+    fun recall_below_floor_and_fpr_above_ceiling_block() {
+        val cm = ConfusionMatrix(50, 30, 70, 50)
+        val cv = goodCv().copy(pooledHoldout = cm)
+        val ev = goodInput().evidence.getValue(engine).copy(crossValidation = cv)
+        val r = ReleaseGate.evaluate(goodInput().copy(evidence = mapOf(engine to ev)))
+        assertTrue(codes(r).contains(BlockCode.METRIC_BELOW_FLOOR))
+        assertTrue(codes(r).contains(BlockCode.FPR_ABOVE_CEILING))
+    }
+
+    @Test
+    fun uncalibrated_fold_blocks() {
+        val cv = goodCv()
+        val broken = cv.copy(
+            folds = cv.folds.dropLast(1) + ThresholdCalibrator.FoldResult(
+                2, ThresholdCalibrator.Outcome.NoFeasibleThreshold(0.05, 0.3), null, MetricValue.Defined(0.9)
+            ),
+            foldsCalibrated = 2
+        )
+        val ev = goodInput().evidence.getValue(engine).copy(crossValidation = broken)
+        val r = ReleaseGate.evaluate(goodInput().copy(evidence = mapOf(engine to ev)))
+        assertTrue(codes(r).contains(BlockCode.FOLD_NOT_CALIBRATED))
+    }
+
+    @Test
+    fun stress_recall_drop_and_missing_cell_block() {
+        val tooMuchDrop = StressMatrix(
+            listOf(
+                StressCell(engine, StressCondition.BASELINE, &quot;c&quot;, &quot;a&quot;.repeat(64), ConfusionMatrix(90, 4, 96, 10)),
+                StressCell(engine, q70, &quot;c-q70&quot;, &quot;b&quot;.repeat(64), ConfusionMatrix(40, 4, 96, 60))
+            ),
+            emptyList()
+        )
+        val ev = goodInput().evidence.getValue(engine).copy(stress = tooMuchDrop)
+        val r = ReleaseGate.evaluate(goodInput().copy(evidence = mapOf(engine to ev)))
+        assertTrue(codes(r).contains(BlockCode.STRESS_RECALL_DROP_EXCEEDED))
+
+        val missing = StressMatrix(listOf(tooMuchDrop.cells[0]), emptyList())
+        val ev2 = ev.copy(stress = missing)
+        val r2 = ReleaseGate.evaluate(goodInput().copy(evidence = mapOf(engine to ev2)))
+        assertTrue(codes(r2).contains(BlockCode.STRESS_CELL_MISSING))
+    }
+
+    @Test
+    fun challenge_false_positive_rate_blocks() {
+        val s = goodStress()
+        val bad = StressMatrix(s.cells, listOf(ChallengeCell(engine, ChallengeClass.BRICKWORK, 50, 20)))
+        val ev = goodInput().evidence.getValue(engine).copy(stress = bad)
+        val r = ReleaseGate.evaluate(goodInput().copy(evidence = mapOf(engine to ev)))
+        assertTrue(codes(r).contains(BlockCode.CHALLENGE_FPR_ABOVE_CEILING))
+    }
+
+    @Test
+    fun benchmark_missing_slow_heavy_or_low_coverage_blocks() {
+        val base = goodInput()
+        val noApi36 = base.evidence.getValue(engine).copy(benchmarks = goodBenches().filter { it.apiLevel != 36 })
+        assertTrue(codes(ReleaseGate.evaluate(base.copy(evidence = mapOf(engine to noApi36)))).contains(BlockCode.BENCHMARK_MISSING))
+
+        val slow = base.evidence.getValue(engine).copy(
+            benchmarks = goodBenches().map { if (it.apiLevel == 36) it.copy(wallMillis = 12_000) else it }
+        )
+        assertTrue(codes(ReleaseGate.evaluate(base.copy(evidence = mapOf(engine to slow)))).contains(BlockCode.BENCHMARK_WALL_EXCEEDED))
+
+        val heavy = base.evidence.getValue(engine).copy(
+            benchmarks = goodBenches().map { it.copy(peakHeapBytes = 300L * 1024 * 1024) }
+        )
+        assertTrue(codes(ReleaseGate.evaluate(base.copy(evidence = mapOf(engine to heavy)))).contains(BlockCode.BENCHMARK_HEAP_EXCEEDED))
+
+        val partial = base.evidence.getValue(engine).copy(
+            benchmarks = goodBenches().map { it.copy(coverageFraction = 0.5) }
+        )
+        assertTrue(codes(ReleaseGate.evaluate(base.copy(evidence = mapOf(engine to partial)))).contains(BlockCode.BENCHMARK_COVERAGE_BELOW_FLOOR))
+    }
+
+    @Test
+    fun regression_against_previous_release_blocks() {
+        val ev = goodInput().evidence.getValue(engine).copy(previousPooledRecall = 0.95)
+        val r = ReleaseGate.evaluate(goodInput().copy(evidence = mapOf(engine to ev)))
+        assertTrue(codes(r).contains(BlockCode.REGRESSION_EXCEEDED))
+    }
+
+    @Test
+    fun d24_anomaly_count_without_matching_array_blocks() {
+        val r = ReleaseGate.evaluate(
+            goodInput().copy(reconciliations = listOf(AnomalyReconciliation(&quot;case-A&quot;, 20, 0)))
+        )
+        assertEquals(GateVerdict.BLOCKED, r.verdict)
+        val reason = r.reasons.first { it.code == BlockCode.ANOMALY_RECONCILIATION_FAILED }
+        assertEquals(&quot;case-A&quot;, reason.subject)
+        assertTrue(reason.detail.contains(&quot;anomalyCount=20&quot;))
+        assertTrue(reason.detail.contains(&quot;has 0 entries&quot;))
+    }
+
+    @Test
+    fun report_is_deterministic_and_reasons_are_sorted() {
+        val input = goodInput().copy(
+            corpora = emptyMap(),
+            reconciliations = listOf(AnomalyReconciliation(&quot;z&quot;, 1, 0), AnomalyReconciliation(&quot;a&quot;, 2, 0))
+        )
+        val a = ReleaseGate.evaluate(input)
+        val b = ReleaseGate.evaluate(input)
+        assertEquals(a.bodyJson, b.bodyJson)
+        assertEquals(a.reportSha256Hex, b.reportSha256Hex)
+        val sorted = a.reasons.sortedWith(compareBy({ it.code.name }, { it.subject }, { it.detail }))
+        assertEquals(sorted, a.reasons)
+        assertTrue(a.bodyJson.contains(&quot;\&quot;verdict\&quot;:\&quot;BLOCKED\&quot;&quot;))
+    }
+}
+</code></pre>
+<hr/>
+<h2>§180 — Integration, acceptance gates, build commands and D24 closure</h2>
+<h3>180.1 File placement</h3></div></body></html>

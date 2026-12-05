@@ -1,0 +1,1044 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PhotoDNA Forensic Studio — Part 1B-1</h1>
+<p><strong>Package:</strong> <code>com.example.armyalfa.photodna.bitstream</code>
+<strong>Depends on:</strong> <code>.contracts</code> and <code>.container</code> from Part 1A only. Still pure Kotlin, no <code>android.*</code>, so every class here runs in a plain JVM JUnit 4 test.</p>
+<table><thead><tr><th>File</th><th>Purpose</th></tr></thead><tbody><tr><td><code>bitstream/BitstreamContracts.kt</code></td><td>Zig-zag order, decode modes, all result and statistics types</td></tr><tr><td><code>bitstream/JpegHuffmanDecoder.kt</code></td><td>Entropy bit reader with stuffing/marker handling, canonical Huffman table, decode primitives</td></tr><tr><td><code>bitstream/JpegQualityEstimator.kt</code></td><td>Annex K reference tables, IJG scaling, exact-fit quality search</td></tr></tbody></table>
+<p><strong>Design rules carried forward.</strong> Every reported number has a coverage record or a sample count. A table that cannot be matched returns a null quality with a residual, never a guessed 75. A decoder that runs out of bits records the number of padding bits it had to invent, and that count travels with the result.</p>
+<p><strong>Two documented invariants, usable directly as test assertions.</strong> The Annex K luminance table sums to 3688; the Annex K chrominance table sums to 5505. Both are asserted in <code>JpegQualityEstimator.selfCheck()</code>.</p>
+<hr/>
+<h2>16. <code>bitstream/BitstreamContracts.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.bitstream
+
+import com.example.armyalfa.photodna.contracts.ByteRange
+import com.example.armyalfa.photodna.contracts.ContainerFinding
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import com.example.armyalfa.photodna.contracts.LimitationNote
+
+/**
+ * PHOTO DNA — Bitstream layer contracts (Layer L2).
+ *
+ * Collections are exposed as List rather than as raw arrays so every type here
+ * is a well-behaved data class with structural equality, which keeps the test
+ * suite simple and stops accidental aliasing of a decoder&#x27;s internal buffer.
+ */
+
+/** JPEG zig-zag scan order: ORDER[k] is the natural index of zig-zag position k. */
+object ZigZag {
+
+    val ORDER: IntArray = intArrayOf(
+        0, 1, 8, 16, 9, 2, 3, 10,
+        17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63
+    )
+
+    /** INVERSE[n] is the zig-zag position of natural index n. */
+    val INVERSE: IntArray = IntArray(64).also { inv -&gt;
+        for (k in 0 until 64) inv[ORDER[k]] = k
+    }
+
+    /** True when the order is a permutation of 0..63. Asserted by the test suite. */
+    fun isValidPermutation(): Boolean {
+        val seen = BooleanArray(64)
+        for (v in ORDER) {
+            if (v !in 0..63 || seen[v]) return false
+            seen[v] = true
+        }
+        return seen.all { it }
+    }
+
+    /** Horizontal frequency index (0..7) of zig-zag position k. */
+    fun frequencyX(k: Int): Int = ORDER[k] and 7
+
+    /** Vertical frequency index (0..7) of zig-zag position k. */
+    fun frequencyY(k: Int): Int = ORDER[k] shr 3
+}
+
+/**
+ * How the entropy decoder stores what it decodes.
+ *
+ * FULL_COEFFICIENTS keeps every quantized coefficient, which progressive JPEG
+ * requires because later scans refine earlier ones. Memory is 128 bytes per
+ * 8x8 block.
+ *
+ * STATISTICS_ONLY keeps one scratch block and feeds each completed block to the
+ * statistics accumulator. Memory is constant, but it works for baseline
+ * sequential frames only.
+ *
+ * AUTO picks FULL_COEFFICIENTS when the frame is progressive or fits the block
+ * budget, and STATISTICS_ONLY otherwise. When a progressive frame exceeds the
+ * budget the decoder reports NOT_EXECUTED with the measured requirement; it
+ * never silently produces a partial coefficient array.
+ */
+enum class CoefficientDecodeMode { FULL_COEFFICIENTS, STATISTICS_ONLY, AUTO }
+
+/** Why a decode stopped. Distinguishes a clean end from every failure kind. */
+enum class ScanTermination {
+    END_OF_SCAN_MARKER,
+    END_OF_DATA,
+    RESTART_RESYNC_FAILED,
+    HUFFMAN_CODE_NOT_FOUND,
+    BIT_STARVATION,
+    COEFFICIENT_INDEX_OUT_OF_RANGE,
+    TABLE_MISSING,
+    BUDGET_EXCEEDED,
+    CANCELLED
+}
+
+/**
+ * Generalized Benford profile over the leading digit of non-zero quantized AC
+ * magnitudes.
+ *
+ * The classic Benford law P(d) = log10(1 + 1/d) describes first digits of
+ * unquantized DCT magnitudes. Quantized AC coefficients of a single-compressed
+ * image follow it only approximately, so both the classic expectation and the
+ * observed distribution are reported and the caller decides. No pass or fail
+ * verdict is produced at this layer.
+ */
+data class BenfordProfile(
+    val sampleCount: Long,
+    val observedCounts: List&lt;Long&gt;,
+    val observedFractions: List&lt;Double&gt;,
+    val classicExpectedFractions: List&lt;Double&gt;,
+    val chiSquare: Double?,
+    val degreesOfFreedom: Int,
+    val maxAbsDeviation: Double?,
+    val executionState: ExecutionState,
+    val note: String
+) {
+    init {
+        require(observedCounts.size == 9) { &quot;Benford needs 9 digit bins, had ${observedCounts.size}&quot; }
+        require(observedFractions.size == 9) { &quot;Benford needs 9 fraction bins&quot; }
+        require(classicExpectedFractions.size == 9) { &quot;Benford needs 9 expected bins&quot; }
+    }
+
+    companion object {
+        /** P(d) = log10(1 + 1/d) for d in 1..9. */
+        val CLASSIC: List&lt;Double&gt; = (1..9).map { d -&gt;
+            kotlin.math.log10(1.0 + 1.0 / d.toDouble())
+        }
+
+        const val MIN_SAMPLES = 1_000L
+
+        fun insufficient(sampleCount: Long) = BenfordProfile(
+            sampleCount = sampleCount,
+            observedCounts = List(9) { 0L },
+            observedFractions = List(9) { 0.0 },
+            classicExpectedFractions = CLASSIC,
+            chiSquare = null,
+            degreesOfFreedom = 8,
+            maxAbsDeviation = null,
+            executionState = ExecutionState.INSUFFICIENT_DATA,
+            note = &quot;Only $sampleCount non-zero AC magnitudes were available; at least &quot; +
+                &quot;$MIN_SAMPLES are required before a first-digit distribution is reported.&quot;
+        )
+    }
+}
+
+/**
+ * Histogram of one AC frequency plus its signed-triplet comb bias.
+ *
+ * For a singly compressed image the quantized histogram of an AC frequency is a
+ * discretised Laplacian: smooth, symmetric and monotone decreasing in |v|. The
+ * bias statistic compares every odd bin against the mean of its two neighbours:
+ *
+ *   bias(v) = ( c(v) - (c(v-1) + c(v+1)) / 2 ) / ( c(v) + (c(v-1) + c(v+1)) / 2 + 1 )
+ *
+ * A singly compressed tail gives a mean bias near zero. Requantization leaves
+ * periodically depleted or over-filled bins, which pushes the mean away from
+ * zero. The statistic is reported with its sample count; it is never turned
+ * into a verdict here.
+ */
+data class CombProfile(
+    val zigZagIndex: Int,
+    val histogramMin: Int,
+    val histogramMax: Int,
+    val counts: List&lt;Long&gt;,
+    val sampleCount: Long,
+    val meanOddBias: Double?,
+    val evaluatedTriplets: Int,
+    val executionState: ExecutionState
+) {
+    init {
+        require(zigZagIndex in 0..63) { &quot;zigZagIndex must be 0..63, was $zigZagIndex&quot; }
+        require(histogramMax &gt;= histogramMin) { &quot;Histogram bounds inverted&quot; }
+        require(counts.size == histogramMax - histogramMin + 1) {
+            &quot;counts size ${counts.size} does not match bounds [$histogramMin,$histogramMax]&quot;
+        }
+    }
+
+    fun countOf(value: Int): Long =
+        if (value &lt; histogramMin || value &gt; histogramMax) 0L else counts[value - histogramMin]
+
+    companion object {
+        const val DEFAULT_HALF_RANGE = 50
+        const val MIN_SAMPLES = 500L
+    }
+}
+
+/** Per-component coefficient statistics. Every figure carries its own count. */
+data class ComponentCoefficientStats(
+    val componentIndex: Int,
+    val componentId: Int,
+    val quantTableId: Int,
+    val horizontalSampling: Int,
+    val verticalSampling: Int,
+    val blocksExpected: Long,
+    val blocksDecoded: Long,
+    val coefficientsEvaluated: Long,
+    val dcMin: Int?,
+    val dcMax: Int?,
+    val dcMean: Double?,
+    val dcVariance: Double?,
+    val acNonZeroCount: Long,
+    val acZeroCount: Long,
+    val acAbsMax: Int,
+    val perFrequencyNonZero: List&lt;Long&gt;,
+    val perFrequencyAbsSum: List&lt;Double&gt;,
+    val saturatedBlockCount: Long,
+    val allZeroAcBlockCount: Long,
+    val benford: BenfordProfile,
+    val comb: List&lt;CombProfile&gt;,
+    val coverage: CoverageRecord
+) {
+    init {
+        require(perFrequencyNonZero.size == 64) { &quot;perFrequencyNonZero must hold 64 entries&quot; }
+        require(perFrequencyAbsSum.size == 64) { &quot;perFrequencyAbsSum must hold 64 entries&quot; }
+    }
+
+    /** Fraction of AC coefficients that are non-zero; null when nothing was read. */
+    val acNonZeroFraction: Double?
+        get() {
+            val total = acNonZeroCount + acZeroCount
+            return if (total &gt; 0L) acNonZeroCount.toDouble() / total.toDouble() else null
+        }
+
+    /** Highest zig-zag index that ever held a non-zero value; -1 when none did. */
+    val highestOccupiedFrequency: Int
+        get() {
+            for (k in 63 downTo 1) if (perFrequencyNonZero[k] &gt; 0L) return k
+            return -1
+        }
+}
+
+/** Result of matching one quantization table against the Annex K reference. */
+data class QuantQualityEstimate(
+    val tableId: Int,
+    val precision: Int,
+    val referenceTable: String,
+    val tableSum: Long,
+    val dcValue: Int,
+    val maxValue: Int,
+    val minValue: Int,
+    val zeroEntryCount: Int,
+    val bestQuality: Int?,
+    val sumAbsResidual: Long?,
+    val maxAbsResidual: Int?,
+    val exactMatch: Boolean,
+    val evidenceLabel: EvidenceLabel,
+    val executionState: ExecutionState,
+    val limitations: List&lt;LimitationNote&gt;,
+    val note: String
+)
+
+/** What one scan contributed, measured rather than assumed. */
+data class ScanDecodeReport(
+    val scanIndex: Int,
+    val entropyRange: ByteRange,
+    val isInterleaved: Boolean,
+    val spectralStart: Int,
+    val spectralEnd: Int,
+    val approxHigh: Int,
+    val approxLow: Int,
+    val mcusExpected: Long,
+    val mcusDecoded: Long,
+    val blocksWritten: Long,
+    val restartMarkersConsumed: Long,
+    val restartResyncFailures: Int,
+    val stuffedBytesSeen: Long,
+    val fillBytesSeen: Long,
+    val paddingBitsSupplied: Long,
+    val bytesConsumed: Long,
+    val termination: ScanTermination,
+    val executionState: ExecutionState,
+    val detail: String
+) {
+    val coverage: CoverageRecord
+        get() = CoverageRecord(
+            expected = mcusExpected,
+            evaluated = minOf(mcusDecoded, mcusExpected),
+            skipped = (mcusExpected - minOf(mcusDecoded, mcusExpected)).coerceAtLeast(0L),
+            skipReasons = if (mcusDecoded &lt; mcusExpected) {
+                mapOf(termination.name to (mcusExpected - mcusDecoded))
+            } else {
+                emptyMap()
+            }
+        )
+}
+
+/**
+ * Decoded quantized coefficients for one component.
+ *
+ * [data] holds blocks in raster order of blocks, 64 values per block, in
+ * NATURAL order (not zig-zag), so index (row, col, n) is at
+ * (row * strideBlocks + col) * 64 + n.
+ */
+class ComponentCoefficientPlane(
+    val componentIndex: Int,
+    val componentId: Int,
+    val strideBlocks: Int,
+    val rowsBlocks: Int,
+    val data: ShortArray
+) {
+    init {
+        require(strideBlocks &gt; 0 &amp;&amp; rowsBlocks &gt; 0) {
+            &quot;Plane geometry must be positive, was ${strideBlocks}x$rowsBlocks&quot;
+        }
+        val expected = strideBlocks.toLong() * rowsBlocks.toLong() * 64L
+        require(data.size.toLong() == expected) {
+            &quot;Plane buffer must hold $expected shorts, held ${data.size}&quot;
+        }
+    }
+
+    val blockCount: Long get() = strideBlocks.toLong() * rowsBlocks.toLong()
+
+    fun offsetOf(blockRow: Int, blockCol: Int): Int {
+        require(blockRow in 0 until rowsBlocks &amp;&amp; blockCol in 0 until strideBlocks) {
+            &quot;Block ($blockRow,$blockCol) outside ${rowsBlocks}x$strideBlocks&quot;
+        }
+        return (blockRow * strideBlocks + blockCol) * 64
+    }
+
+    /** Natural-order coefficient n of one block. */
+    fun coefficient(blockRow: Int, blockCol: Int, naturalIndex: Int): Int {
+        require(naturalIndex in 0..63) { &quot;naturalIndex must be 0..63&quot; }
+        return data[offsetOf(blockRow, blockCol) + naturalIndex].toInt()
+    }
+
+    /** Copies one block into a fresh 64-entry natural-order array. */
+    fun copyBlock(blockRow: Int, blockCol: Int): IntArray {
+        val off = offsetOf(blockRow, blockCol)
+        return IntArray(64) { data[off + it].toInt() }
+    }
+}
+
+/** Everything the bitstream layer produced for one file. */
+data class JpegBitstreamResult(
+    val executionState: ExecutionState,
+    val decodeMode: CoefficientDecodeMode,
+    val frameWidth: Int?,
+    val frameHeight: Int?,
+    val isProgressive: Boolean,
+    val componentStats: List&lt;ComponentCoefficientStats&gt;,
+    val qualityEstimates: List&lt;QuantQualityEstimate&gt;,
+    val scanReports: List&lt;ScanDecodeReport&gt;,
+    val planes: List&lt;ComponentCoefficientPlane&gt;,
+    val totalBlocksDecoded: Long,
+    val totalBlocksExpected: Long,
+    val coverage: CoverageRecord,
+    val findings: List&lt;ContainerFinding&gt;,
+    val failureReason: String?,
+    val elapsedNanos: Long
+) {
+    val hasCoefficients: Boolean get() = planes.isNotEmpty()
+
+    fun statsFor(componentId: Int): ComponentCoefficientStats? =
+        componentStats.firstOrNull { it.componentId == componentId }
+
+    fun planeFor(componentId: Int): ComponentCoefficientPlane? =
+        planes.firstOrNull { it.componentId == componentId }
+
+    companion object {
+        fun unsupported(reason: String, findings: List&lt;ContainerFinding&gt; = emptyList()) =
+            JpegBitstreamResult(
+                executionState = ExecutionState.UNSUPPORTED,
+                decodeMode = CoefficientDecodeMode.STATISTICS_ONLY,
+                frameWidth = null,
+                frameHeight = null,
+                isProgressive = false,
+                componentStats = emptyList(),
+                qualityEstimates = emptyList(),
+                scanReports = emptyList(),
+                planes = emptyList(),
+                totalBlocksDecoded = 0L,
+                totalBlocksExpected = 0L,
+                coverage = CoverageRecord.NOT_APPLICABLE,
+                findings = findings,
+                failureReason = reason,
+                elapsedNanos = 0L
+            )
+
+        fun notExecuted(reason: String, findings: List&lt;ContainerFinding&gt; = emptyList()) =
+            unsupported(reason, findings).copy(executionState = ExecutionState.NOT_EXECUTED)
+
+        fun failed(reason: String, findings: List&lt;ContainerFinding&gt; = emptyList()) =
+            unsupported(reason, findings).copy(executionState = ExecutionState.FAILED)
+    }
+}
+
+/** Thrown inside the decoder and always converted into a ScanTermination. */
+class EntropyDecodeException(
+    val termination: ScanTermination,
+    message: String
+) : RuntimeException(message)
+</code></pre>
+<hr/>
+<h2>17. <code>bitstream/JpegHuffmanDecoder.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.bitstream
+
+import com.example.armyalfa.photodna.contracts.JpegHuffmanTable
+import com.example.armyalfa.photodna.contracts.ParseStatus
+
+/**
+ * PHOTO DNA — Entropy bit reader and canonical Huffman decoder.
+ *
+ * Byte rules inside an entropy-coded segment:
+ *   FF 00        a literal FF data byte; the 00 is removed (byte stuffing)
+ *   FF FF        a fill byte; one FF is discarded and the scan re-examined
+ *   FF D0..D7    a restart marker; it terminates the current entropy run
+ *   FF xx        any other marker; it terminates the scan
+ *
+ * When the reader runs past the end of its window it supplies zero bits and
+ * counts them in [paddingBitsSupplied]. Those bits are not evidence, and the
+ * count is reported so a caller can see exactly how much of a decode rested on
+ * invented input.
+ */
+class EntropyBitReader(
+    private val data: ByteArray,
+    val windowStart: Long,
+    val windowEnd: Long
+) {
+    init {
+        require(windowStart &gt;= 0L) { &quot;windowStart must be &gt;= 0&quot; }
+        require(windowEnd &gt;= windowStart) { &quot;Window end precedes start&quot; }
+        require(windowEnd &lt;= data.size.toLong()) { &quot;Window end exceeds buffer&quot; }
+    }
+
+    var bytePosition: Long = windowStart
+        private set
+
+    private var bitBuffer: Int = 0
+    private var bitsLeft: Int = 0
+
+    var markerHit: Boolean = false
+        private set
+
+    /** The marker code that stopped the reader, or -1 when it simply ran out. */
+    var markerCode: Int = -1
+        private set
+
+    var stuffedBytes: Long = 0L
+        private set
+
+    var fillBytes: Long = 0L
+        private set
+
+    var paddingBitsSupplied: Long = 0L
+        private set
+
+    val bytesConsumed: Long get() = bytePosition - windowStart
+
+    /** True when the stop condition is a restart marker rather than a real end. */
+    val stoppedOnRestart: Boolean get() = markerHit &amp;&amp; markerCode in 0xD0..0xD7
+
+    fun nextBit(): Int {
+        if (bitsLeft == 0 &amp;&amp; !fillByte()) {
+            paddingBitsSupplied++
+            return 0
+        }
+        bitsLeft--
+        return (bitBuffer shr bitsLeft) and 1
+    }
+
+    /** Reads [count] bits most-significant first. count must be 0..16. */
+    fun receive(count: Int): Int {
+        require(count in 0..16) { &quot;receive count must be 0..16, was $count&quot; }
+        var v = 0
+        for (i in 0 until count) v = (v shl 1) or nextBit()
+        return v
+    }
+
+    /**
+     * ITU-T T.81 EXTEND: turns an [length]-bit magnitude into a signed value.
+     * Values below 2^(length-1) represent the negative half of the range.
+     */
+    fun receiveAndExtend(length: Int): Int {
+        if (length == 0) return 0
+        val v = receive(length)
+        return if (v &lt; (1 shl (length - 1))) v - (1 shl length) + 1 else v
+    }
+
+    /** Discards the remainder of the current byte. Used before a restart marker. */
+    fun alignToByte() {
+        bitsLeft = 0
+    }
+
+    /**
+     * Skips to the next restart marker and consumes it.
+     * Returns its index 0..7, or -1 when no restart marker follows.
+     * [skippedBytes] receives the number of bytes discarded before the marker.
+     */
+    fun consumeRestartMarker(skippedBytes: LongArray? = null): Int {
+        alignToByte()
+        var skipped = 0L
+        while (bytePosition + 1L &lt; windowEnd) {
+            val b = data[bytePosition.toInt()].toInt() and 0xFF
+            if (b != 0xFF) {
+                bytePosition++
+                skipped++
+                continue
+            }
+            val n = data[(bytePosition + 1L).toInt()].toInt() and 0xFF
+            when {
+                n in 0xD0..0xD7 -&gt; {
+                    bytePosition += 2L
+                    markerHit = false
+                    markerCode = -1
+                    skippedBytes?.let { it[0] = skipped }
+                    return n - 0xD0
+                }
+                n == 0x00 -&gt; {
+                    bytePosition += 2L
+                    skipped += 2L
+                }
+                n == 0xFF -&gt; {
+                    bytePosition++
+                    skipped++
+                }
+                else -&gt; {
+                    markerHit = true
+                    markerCode = n
+                    skippedBytes?.let { it[0] = skipped }
+                    return -1
+                }
+            }
+        }
+        markerHit = true
+        markerCode = -1
+        skippedBytes?.let { it[0] = skipped }
+        return -1
+    }
+
+    private fun fillByte(): Boolean {
+        if (markerHit) return false
+        while (bytePosition &lt; windowEnd) {
+            val b = data[bytePosition.toInt()].toInt() and 0xFF
+            if (b != 0xFF) {
+                bytePosition++
+                bitBuffer = b
+                bitsLeft = 8
+                return true
+            }
+            if (bytePosition + 1L &gt;= windowEnd) {
+                markerHit = true
+                markerCode = -1
+                bytePosition = windowEnd
+                return false
+            }
+            val n = data[(bytePosition + 1L).toInt()].toInt() and 0xFF
+            when {
+                n == 0x00 -&gt; {
+                    bytePosition += 2L
+                    stuffedBytes++
+                    bitBuffer = 0xFF
+                    bitsLeft = 8
+                    return true
+                }
+                n == 0xFF -&gt; {
+                    bytePosition++
+                    fillBytes++
+                }
+                else -&gt; {
+                    markerHit = true
+                    markerCode = n
+                    return false
+                }
+            }
+        }
+        markerHit = true
+        markerCode = -1
+        return false
+    }
+}
+
+/**
+ * A canonical JPEG Huffman table in decode form.
+ *
+ * Built per ITU-T T.81 Annex C/F: codes of length L occupy the contiguous range
+ * [minCode[L], maxCode[L]], and the symbol for a matched code is
+ * values[valPtr[L] + code - minCode[L]].
+ */
+class CanonicalHuffmanTable private constructor(
+    val tableClass: Int,
+    val tableId: Int,
+    private val minCode: IntArray,
+    private val maxCode: IntArray,
+    private val valPtr: IntArray,
+    private val values: IntArray,
+    val symbolCount: Int,
+    val maxCodeLength: Int
+) {
+    val isDc: Boolean get() = tableClass == 0
+    val isAc: Boolean get() = tableClass == 1
+
+    /** Decodes one symbol. Throws rather than returning a substituted value. */
+    fun decode(reader: EntropyBitReader): Int {
+        var code = 0
+        for (length in 1..16) {
+            code = (code shl 1) or reader.nextBit()
+            val hi = maxCode[length]
+            if (hi &gt;= 0 &amp;&amp; code &lt;= hi) {
+                val index = valPtr[length] + (code - minCode[length])
+                if (index &lt; 0 || index &gt;= values.size) {
+                    throw EntropyDecodeException(
+                        ScanTermination.HUFFMAN_CODE_NOT_FOUND,
+                        &quot;Huffman table class $tableClass id $tableId resolved code 0x%X of &quot; +
+                            &quot;length $length to symbol index $index, outside 0..${values.size - 1}.&quot;
+                            .format(code)
+                    )
+                }
+                return values[index]
+            }
+        }
+        throw EntropyDecodeException(
+            ScanTermination.HUFFMAN_CODE_NOT_FOUND,
+            &quot;No Huffman code of 16 bits or fewer matched in table class $tableClass id $tableId &quot; +
+                &quot;at byte offset ${reader.bytePosition}.&quot;
+        )
+    }
+
+    override fun toString(): String =
+        &quot;CanonicalHuffmanTable(class=$tableClass, id=$tableId, symbols=$symbolCount, &quot; +
+            &quot;maxLength=$maxCodeLength)&quot;
+
+    companion object {
+
+        /**
+         * Builds the decode form from a parsed DHT table.
+         * Returns null when the table is unusable, with the reason in [reason].
+         */
+        fun build(source: JpegHuffmanTable, reason: StringBuilder): CanonicalHuffmanTable? {
+            if (source.status == ParseStatus.TRUNCATED) {
+                reason.append(
+                    &quot;DHT class ${source.tableClass} id ${source.tableId} was truncated during &quot; +
+                        &quot;parsing and holds no symbol list.&quot;
+                )
+                return null
+            }
+
+            val total = source.bits.sum()
+            if (total == 0) {
+                reason.append(
+                    &quot;DHT class ${source.tableClass} id ${source.tableId} declares no symbols.&quot;
+                )
+                return null
+            }
+            if (total != source.huffVal.size) {
+                reason.append(
+                    &quot;DHT class ${source.tableClass} id ${source.tableId} declares $total symbols &quot; +
+                        &quot;but carries ${source.huffVal.size}.&quot;
+                )
+                return null
+            }
+            if (total &gt; 256) {
+                reason.append(
+                    &quot;DHT class ${source.tableClass} id ${source.tableId} declares $total symbols, &quot; +
+                        &quot;above the 256 a byte-valued alphabet allows.&quot;
+                )
+                return null
+            }
+
+            val minCode = IntArray(17)
+            val maxCode = IntArray(17) { -1 }
+            val valPtr = IntArray(17)
+
+            var code = 0
+            var k = 0
+            var longest = 0
+            for (length in 1..16) {
+                val n = source.bits[length - 1]
+                if (n &lt; 0) {
+                    reason.append(&quot;DHT BITS[$length] is negative.&quot;)
+                    return null
+                }
+                if (n == 0) {
+                    maxCode[length] = -1
+                    code = code shl 1
+                    continue
+                }
+                valPtr[length] = k
+                minCode[length] = code
+                code += n
+                k += n
+                maxCode[length] = code - 1
+                longest = length
+                // A canonical code of length L cannot exceed 2^L - 1.
+                if (code &gt; (1 shl length)) {
+                    reason.append(
+                        &quot;DHT class ${source.tableClass} id ${source.tableId} over-subscribes the &quot; +
+                            &quot;code space at length $length; the canonical assignment is not &quot; +
+                            &quot;realisable.&quot;
+                    )
+                    return null
+                }
+                code = code shl 1
+            }
+
+            for (v in source.huffVal) {
+                if (v !in 0..255) {
+                    reason.append(&quot;DHT symbol $v is outside the byte range 0..255.&quot;)
+                    return null
+                }
+            }
+
+            return CanonicalHuffmanTable(
+                tableClass = source.tableClass,
+                tableId = source.tableId,
+                minCode = minCode,
+                maxCode = maxCode,
+                valPtr = valPtr,
+                values = source.huffVal.copyOf(),
+                symbolCount = total,
+                maxCodeLength = longest
+            )
+        }
+
+        /**
+         * Builds the full table set keyed by (class shl 4) or id, keeping the
+         * last definition of each slot, which is what a redefining DHT means.
+         */
+        fun buildAll(
+            sources: List&lt;JpegHuffmanTable&gt;,
+            onReject: (JpegHuffmanTable, String) -&gt; Unit
+        ): Map&lt;Int, CanonicalHuffmanTable&gt; {
+            val out = LinkedHashMap&lt;Int, CanonicalHuffmanTable&gt;()
+            for (src in sources) {
+                val reason = StringBuilder()
+                val table = build(src, reason)
+                if (table == null) {
+                    onReject(src, reason.toString())
+                    continue
+                }
+                out[key(src.tableClass, src.tableId)] = table
+            }
+            return out
+        }
+
+        fun key(tableClass: Int, tableId: Int): Int = (tableClass shl 4) or (tableId and 0x0F)
+    }
+}
+</code></pre>
+<hr/>
+<h2>18. <code>bitstream/JpegQualityEstimator.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.bitstream
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import com.example.armyalfa.photodna.contracts.JpegQuantTable
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import kotlin.math.abs
+
+/**
+ * PHOTO DNA — Quantization table analysis and IJG quality estimation.
+ *
+ * The reference tables are the example tables of ITU-T T.81 Annex K, K.1
+ * (luminance) and K.2 (chrominance), stored here in zig-zag order to match the
+ * order a DQT segment stores them in.
+ *
+ * The scaling rule is the one the IJG library uses, which almost every encoder
+ * in circulation follows:
+ *
+ *   scale = if (q &lt; 50) 5000 / q else 200 - 2 * q      for q in 1..100
+ *   value = clamp((base * scale + 50) / 100, 1, 255)   integer division
+ *
+ * Estimation searches q over 1..100 and reports the q with the smallest sum of
+ * absolute residuals, together with that residual. A table produced by a
+ * different scaling rule yields a large residual, and the caller can see that
+ * rather than being handed a confident wrong number.
+ *
+ * Nothing here turns a quality figure into a statement about authenticity.
+ */
+object JpegQualityEstimator {
+
+    const val ENGINE_ID = &quot;photodna.bitstream.quality&quot;
+    const val ENGINE_VERSION = &quot;1.0.0&quot;
+
+    /** Annex K.1 luminance example table, zig-zag order. Sums to 3688. */
+    val ANNEX_K_LUMINANCE_ZIGZAG: IntArray = toZigZag(
+        intArrayOf(
+            16, 11, 10, 16, 24, 40, 51, 61,
+            12, 12, 14, 19, 26, 58, 60, 55,
+            14, 13, 16, 24, 40, 57, 69, 56,
+            14, 17, 22, 29, 51, 87, 80, 62,
+            18, 22, 37, 56, 68, 109, 103, 77,
+            24, 35, 55, 64, 81, 104, 113, 92,
+            49, 64, 78, 87, 103, 121, 120, 101,
+            72, 92, 95, 98, 112, 100, 103, 99
+        )
+    )
+
+    /** Annex K.2 chrominance example table, zig-zag order. Sums to 5505. */
+    val ANNEX_K_CHROMINANCE_ZIGZAG: IntArray = toZigZag(
+        intArrayOf(
+            17, 18, 24, 47, 99, 99, 99, 99,
+            18, 21, 26, 66, 99, 99, 99, 99,
+            24, 26, 56, 99, 99, 99, 99, 99,
+            47, 66, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99,
+            99, 99, 99, 99, 99, 99, 99, 99
+        )
+    )
+
+    const val ANNEX_K_LUMINANCE_SUM = 3688L
+    const val ANNEX_K_CHROMINANCE_SUM = 5505L
+
+    /** A residual above this is reported as a non-standard table. */
+    const val NON_STANDARD_RESIDUAL_THRESHOLD = 64L
+
+    private fun toZigZag(natural: IntArray): IntArray {
+        require(natural.size == 64) { &quot;A quantization table holds 64 entries&quot; }
+        return IntArray(64) { k -&gt; natural[ZigZag.ORDER[k]] }
+    }
+
+    /** Converts a zig-zag ordered table back to natural raster order. */
+    fun toNatural(zigZag: IntArray): IntArray {
+        require(zigZag.size == 64) { &quot;A quantization table holds 64 entries&quot; }
+        val out = IntArray(64)
+        for (k in 0 until 64) out[ZigZag.ORDER[k]] = zigZag[k]
+        return out
+    }
+
+    /** IJG scale factor for a quality in 1..100. */
+    fun scaleFactor(quality: Int): Int {
+        require(quality in 1..100) { &quot;Quality must be 1..100, was $quality&quot; }
+        return if (quality &lt; 50) 5000 / quality else 200 - quality * 2
+    }
+
+    /** One scaled entry, with the 8-bit clamp the IJG library applies. */
+    fun scaleEntry(base: Int, quality: Int, precision: Int): Int {
+        val scale = scaleFactor(quality)
+        val raw = (base.toLong() * scale.toLong() + 50L) / 100L
+        val ceiling = if (precision == 0) 255L else 32767L
+        return raw.coerceIn(1L, ceiling).toInt()
+    }
+
+    /** Predicts a whole table at the given quality. Input and output are zig-zag. */
+    fun predictTable(baseZigZag: IntArray, quality: Int, precision: Int): IntArray {
+        require(baseZigZag.size == 64) { &quot;A base table holds 64 entries&quot; }
+        return IntArray(64) { scaleEntry(baseZigZag[it], quality, precision) }
+    }
+
+    data class FitResult(val quality: Int, val sumAbsResidual: Long, val maxAbsResidual: Int)
+
+    /** Searches q in 1..100 for the closest fit to [observedZigZag]. */
+    fun bestFit(observedZigZag: IntArray, baseZigZag: IntArray, precision: Int): FitResult {
+        require(observedZigZag.size == 64) { &quot;An observed table holds 64 entries&quot; }
+        var bestQuality = 1
+        var bestSum = Long.MAX_VALUE
+        var bestMax = Int.MAX_VALUE
+        for (q in 1..100) {
+            var sum = 0L
+            var max = 0
+            for (k in 0 until 64) {
+                val d = abs(observedZigZag[k] - scaleEntry(baseZigZag[k], q, precision))
+                sum += d.toLong()
+                if (d &gt; max) max = d
+            }
+            if (sum &lt; bestSum || (sum == bestSum &amp;&amp; max &lt; bestMax)) {
+                bestSum = sum
+                bestMax = max
+                bestQuality = q
+            }
+        }
+        return FitResult(bestQuality, bestSum, bestMax)
+    }
+
+    /**
+     * Analyses one DQT table.
+     *
+     * [isChrominanceSlot] selects the reference table. Table id 0 is treated as
+     * luminance and any other id as chrominance, which is the near-universal
+     * convention; when a frame contradicts it the caller passes the right value.
+     */
+    fun estimate(
+        table: JpegQuantTable,
+        isChrominanceSlot: Boolean
+    ): QuantQualityEstimate {
+        val values = table.values
+        var sum = 0L
+        var maxValue = Int.MIN_VALUE
+        var minValue = Int.MAX_VALUE
+        var zeros = 0
+        for (v in values) {
+            sum += v.toLong()
+            if (v &gt; maxValue) maxValue = v
+            if (v &lt; minValue) minValue = v
+            if (v == 0) zeros++
+        }
+
+        val referenceName = if (isChrominanceSlot) &quot;AnnexK.2 chrominance&quot; else &quot;AnnexK.1 luminance&quot;
+        val base = if (isChrominanceSlot) ANNEX_K_CHROMINANCE_ZIGZAG else ANNEX_K_LUMINANCE_ZIGZAG
+
+        if (zeros &gt; 0) {
+            return QuantQualityEstimate(
+                tableId = table.tableId,
+                precision = table.precision,
+                referenceTable = referenceName,
+                tableSum = sum,
+                dcValue = values[0],
+                maxValue = maxValue,
+                minValue = minValue,
+                zeroEntryCount = zeros,
+                bestQuality = null,
+                sumAbsResidual = null,
+                maxAbsResidual = null,
+                exactMatch = false,
+                evidenceLabel = EvidenceLabel.DIRECTLY_EXTRACTED,
+                executionState = ExecutionState.INVALID_INPUT,
+                limitations = listOf(
+                    LimitationNote(
+                        &quot;ZERO_QUANTIZATION_DIVISOR&quot;,
+                        &quot;The table holds $zeros zero entr(y/ies). A zero divisor cannot &quot; +
+                            &quot;dequantize a coefficient, so no quality is estimated and no &quot; +
+                            &quot;substitute value is used.&quot;
+                    )
+                ),
+                note = &quot;Table ${table.tableId} is unusable for dequantization.&quot;
+            )
+        }
+
+        val fit = bestFit(values, base, table.precision)
+        val exact = fit.sumAbsResidual == 0L
+        val standard = fit.sumAbsResidual &lt;= NON_STANDARD_RESIDUAL_THRESHOLD
+
+        val note = when {
+            exact -&gt; &quot;Table ${table.tableId} matches $referenceName scaled to IJG quality &quot; +
+                &quot;${fit.quality} exactly.&quot;
+            standard -&gt; &quot;Table ${table.tableId} is closest to $referenceName at IJG quality &quot; +
+                &quot;${fit.quality}, with a total absolute residual of ${fit.sumAbsResidual} across &quot; +
+                &quot;64 entries (largest single deviation ${fit.maxAbsResidual}).&quot;
+            else -&gt; &quot;Table ${table.tableId} does not follow the IJG scaling of $referenceName. &quot; +
+                &quot;The closest quality is ${fit.quality} with a total absolute residual of &quot; +
+                &quot;${fit.sumAbsResidual}, above the threshold of &quot; +
+                &quot;$NON_STANDARD_RESIDUAL_THRESHOLD. The encoder used a custom table.&quot;
+        }
+
+        val limitations = ArrayList&lt;LimitationNote&gt;(2)
+        if (!standard) {
+            limitations.add(
+                LimitationNote(
+                    &quot;NON_STANDARD_QUANT_TABLE&quot;,
+                    &quot;The quality figure is the nearest IJG-scaled Annex K table, not a value &quot; +
+                        &quot;the encoder recorded. For a custom table it carries no encoder meaning.&quot;
+                )
+            )
+        }
+        limitations.add(
+            LimitationNote(
+                &quot;QUALITY_IS_NOT_PROVENANCE&quot;,
+                &quot;A quality estimate describes the final compression step only. It says nothing &quot; +
+                    &quot;about how many times an image was compressed or edited.&quot;
+            )
+        )
+
+        return QuantQualityEstimate(
+            tableId = table.tableId,
+            precision = table.precision,
+            referenceTable = referenceName,
+            tableSum = sum,
+            dcValue = values[0],
+            maxValue = maxValue,
+            minValue = minValue,
+            zeroEntryCount = 0,
+            bestQuality = fit.quality,
+            sumAbsResidual = fit.sumAbsResidual,
+            maxAbsResidual = fit.maxAbsResidual,
+            exactMatch = exact,
+            evidenceLabel = if (exact) {
+                EvidenceLabel.DIRECTLY_CALCULATED
+            } else {
+                EvidenceLabel.STATISTICALLY_INFERRED
+            },
+            executionState = ExecutionState.COMPLETE,
+            limitations = limitations,
+            note = note
+        )
+    }
+
+    /** Analyses every table of a frame, choosing the reference by table id. */
+    fun estimateAll(tables: List&lt;JpegQuantTable&gt;): List&lt;QuantQualityEstimate&gt; {
+        // A redefining DQT replaces an earlier slot, so keep the last of each id.
+        val latest = LinkedHashMap&lt;Int, JpegQuantTable&gt;()
+        for (t in tables) latest[t.tableId] = t
+        return latest.values.map { estimate(it, isChrominanceSlot = it.tableId != 0) }
+    }
+
+    /**
+     * Combines per-table qualities into one figure for display.
+     * Returns null when no table produced a quality.
+     */
+    fun representativeQuality(estimates: List&lt;QuantQualityEstimate&gt;): Int? {
+        val lumaFirst = estimates.sortedBy { it.tableId }
+        return lumaFirst.firstOrNull { it.bestQuality != null }?.bestQuality
+    }
+
+    /**
+     * Structural self-check for the reference data. Returns an empty list when
+     * everything holds; the JUnit suite asserts exactly that.
+     */
+    fun selfCheck(): List&lt;String&gt; {
+        val problems = ArrayList&lt;String&gt;()
+        if (!ZigZag.isValidPermutation()) {
+            problems.add(&quot;ZigZag.ORDER is not a permutation of 0..63.&quot;)
+        }
+        val lumaSum = ANNEX_K_LUMINANCE_ZIGZAG.sumOf { it.toLong() }
+        if (lumaSum != ANNEX_K_LUMINANCE_SUM) {
+            problems.add(&quot;Annex K.1 luminance table sums to $lumaSum, expected $ANNEX_K_LUMINANCE_SUM.&quot;)
+        }
+        val chromaSum = ANNEX_K_CHROMINANCE_ZIGZAG.sumOf { it.toLong() }
+        if (chromaSum != ANNEX_K_CHROMINANCE_SUM) {
+            problems.add(
+                &quot;Annex K.2 chrominance table sums to $chromaSum, expected $ANNEX_K_CHROMINANCE_SUM.&quot;
+            )
+        }
+        if (ANNEX_K_LUMINANCE_ZIGZAG[0] != 16) {
+            problems.add(&quot;Annex K.1 DC entry is ${ANNEX_K_LUMINANCE_ZIGZAG[0]}, expected 16.&quot;)
+        }
+        if (ANNEX_K_CHROMINANCE_ZIGZAG[0] != 17) {
+            problems.add(&quot;Annex K.2 DC entry is ${ANNEX_K_CHROMINANCE_ZIGZAG[0]}, expected 17.&quot;)
+        }
+        if (scaleFactor(50) != 100) {
+            problems.add(&quot;scaleFactor(50) is ${scaleFactor(50)}, expected 100.&quot;)
+        }
+        if (scaleFactor(100) != 0) {
+            problems.add(&quot;scaleFactor(100) is ${scaleFactor(100)}, expected 0.&quot;)
+        }
+        val q50 = predictTable(ANNEX_K_LUMINANCE_ZIGZAG, 50, 0)
+        if (!q50.contentEquals(ANNEX_K_LUMINANCE_ZIGZAG)) {
+            problems.add(&quot;Quality 50 does not reproduce the unscaled Annex K.1 table.&quot;)
+        }
+        val q100 = predictTable(ANNEX_K_LUMINANCE_ZIGZAG, 100, 0)
+        if (q100.any { it != 1 }) {
+            problems.add(&quot;Quality 100 does not clamp every Annex K.1 entry to 1.&quot;)
+        }
+        for (k in 0 until 64) {
+            if (toNatural(ANNEX_K_LUMINANCE_ZIGZAG)[ZigZag.ORDER[k]] != ANNEX_K_LUMINANCE_ZIGZAG[k]) {
+                problems.add(&quot;toNatural does not invert the zig-zag mapping at position $k.&quot;)
+                break
+            }
+        }
+        return problems
+    }
+}
+</code></pre>
+<hr/>
+<h2>Status</h2>
+<p>Three files complete. <code>.bitstream</code> now has its contracts, its entropy reader and Huffman machinery, and its quality estimator, all compilable and testable without the decoder.</p>
+<p>Reply <strong>continue</strong> for Part 1B-2: <code>JpegCoefficientStatistics.kt</code> (streaming accumulator, Benford, per-frequency comb bias, saturation and coverage) and <code>JpegBitstreamDctEngine.kt</code> (baseline sequential and full progressive entropy decode, restart resynchronisation, plane allocation with a block budget, and the <code>ForensicEngine</code> wrapper).</p></div></body></html>

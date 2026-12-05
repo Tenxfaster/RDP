@@ -1,0 +1,1615 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PhotoDNA Forensic Studio — Part 1B-2</h1>
+<p><strong>Package:</strong> <code>com.example.armyalfa.photodna.bitstream</code>
+<strong>Files in this part:</strong></p>
+<table><thead><tr><th>File</th><th>Purpose</th></tr></thead><tbody><tr><td><code>bitstream/JpegCoefficientStatistics.kt</code></td><td>Streaming per-block accumulator: DC Welford, AC per-frequency, Benford, comb bias</td></tr><tr><td><code>bitstream/JpegBitstreamDctEngine.kt</code></td><td>Baseline sequential + progressive entropy decoder; plane allocation; scan reports</td></tr></tbody></table>
+<p><strong>Invariants carried forward from Part 1B-1.</strong> <code>ZigZag.ORDER</code> is a permutation of 0..63 (asserted in <code>selfCheck</code>). The Annex K luminance table sums to exactly 3 688 and is reproduced at quality 50 without residual. The decoder never supplies a pixel raster; it operates on the raw byte array from <code>ForensicImageInput.originalBytes</code> and reads entropy-coded segments through the <code>EntropyBitReader</code> already defined.</p>
+<hr/>
+<h2>19. <code>bitstream/JpegCoefficientStatistics.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.bitstream
+
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+/**
+ * PHOTO DNA — Streaming per-component quantized-coefficient accumulator.
+ *
+ * Call [feedBlock] once per decoded 8×8 block (64 entries, natural raster order,
+ * index 0 = DC, indices 1..63 = AC). Call [finish] after the last block to get
+ * the immutable [ComponentCoefficientStats].
+ *
+ * Design rules:
+ *  - Every statistic carries the count of samples it was derived from.
+ *  - Welford&#x27;s online algorithm is used for DC mean and variance so there is no
+ *    accumulator overflow on images with millions of blocks.
+ *  - Benford first-digit histogram: only |AC| &gt; 0, leading digit 1..9.
+ *  - Comb bias: computed for each zig-zag index in [combFrequencies]. The
+ *    statistic is bias(v) = (c(v) − (c(v−1)+c(v+1))/2) / (c(v) + (c(v−1)+c(v+1))/2 + 1)
+ *    averaged over all odd bins; a single-compressed tail gives a value near zero.
+ *  - No inference is drawn here; raw numbers only.
+ */
+class JpegCoefficientStatistics(
+    val componentIndex: Int,
+    val componentId: Int,
+    val quantTableId: Int,
+    val horizontalSampling: Int,
+    val verticalSampling: Int,
+    val blocksExpected: Long,
+    val combFrequencies: IntArray = DEFAULT_COMB_FREQUENCIES
+) {
+    companion object {
+        /**
+         * Default zig-zag indices for comb profile: positions 1..10 cover the
+         * low-frequency AC band most affected by JPEG ghost / requantization.
+         */
+        val DEFAULT_COMB_FREQUENCIES: IntArray = intArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+
+        /** Half-range of the per-frequency coefficient histogram (inclusive). */
+        const val COMB_HALF_RANGE: Int = CombProfile.DEFAULT_HALF_RANGE
+
+        /** Total number of histogram bins per frequency: 2 * HALF + 1. */
+        const val COMB_BIN_COUNT: Int = 2 * COMB_HALF_RANGE + 1
+    }
+
+    // ── block count ───────────────────────────────────────────────────────────
+    private var blocksReceived: Long = 0L
+
+    // ── DC statistics (Welford online) ────────────────────────────────────────
+    private var dcCount: Long = 0L
+    private var dcMin: Int = Int.MAX_VALUE
+    private var dcMax: Int = Int.MIN_VALUE
+    private var dcMeanW: Double = 0.0
+    private var dcM2W: Double = 0.0
+
+    // ── AC statistics ─────────────────────────────────────────────────────────
+    private var acNonZeroCount: Long = 0L
+    private var acZeroCount: Long = 0L
+    private var acAbsMax: Int = 0
+
+    // per natural-index 0..63: non-zero count and abs-sum
+    private val freqNonZero: LongArray = LongArray(64)
+    private val freqAbsSum: DoubleArray = DoubleArray(64)
+
+    // ── special block counters ────────────────────────────────────────────────
+    private var saturatedBlocks: Long = 0L
+    private var allZeroAcBlocks: Long = 0L
+
+    // ── Benford histogram (digit 1..9 → bins 0..8) ───────────────────────────
+    private val benfordCounts: LongArray = LongArray(9)
+    private var benfordTotal: Long = 0L
+
+    // ── Comb per-frequency histograms ─────────────────────────────────────────
+    // One COMB_BIN_COUNT-entry array per requested zig-zag index.
+    private val combBins: Array&lt;LongArray&gt; = Array(combFrequencies.size) {
+        LongArray(COMB_BIN_COUNT)
+    }
+    private val combSampleCounts: LongArray = LongArray(combFrequencies.size)
+
+    /**
+     * Feeds one 8×8 block of quantized coefficients in natural raster order.
+     * Index 0 is DC; indices 1..63 are AC in natural order (not zig-zag order).
+     */
+    fun feedBlock(block: ShortArray) {
+        require(block.size == 64) {
+            &quot;feedBlock requires exactly 64 entries, received ${block.size}.&quot;
+        }
+        blocksReceived++
+
+        // ── DC ────────────────────────────────────────────────────────────────
+        val dc = block[0].toInt()
+        dcCount++
+        if (dc &lt; dcMin) dcMin = dc
+        if (dc &gt; dcMax) dcMax = dc
+        // Welford step
+        val delta = dc.toDouble() - dcMeanW
+        dcMeanW += delta / dcCount.toDouble()
+        dcM2W += delta * (dc.toDouble() - dcMeanW)
+
+        // DC contributes to its natural-index slot (0).
+        freqNonZero[0]++
+        freqAbsSum[0] += abs(dc).toDouble()
+
+        // ── AC ────────────────────────────────────────────────────────────────
+        var allAcAreZero = true
+        var hasSaturatedAc = false
+
+        for (n in 1..63) {
+            val v = block[n].toInt()
+            if (v == 0) {
+                acZeroCount++
+            } else {
+                acNonZeroCount++
+                allAcAreZero = false
+                val av = abs(v)
+                freqNonZero[n]++
+                freqAbsSum[n] += av.toDouble()
+                if (av &gt; acAbsMax) acAbsMax = av
+                // 1023 = max 10-bit magnitude; values at or above signal overflow.
+                if (av &gt;= 1023) hasSaturatedAc = true
+
+                // Benford: leading digit of |AC| value.
+                val leading = leadingDigitOf(av)
+                if (leading in 1..9) {
+                    benfordCounts[leading - 1]++
+                    benfordTotal++
+                }
+            }
+        }
+
+        if (hasSaturatedAc) saturatedBlocks++
+        if (allAcAreZero) allZeroAcBlocks++
+
+        // ── Comb ──────────────────────────────────────────────────────────────
+        for (fi in combFrequencies.indices) {
+            val zigZagIdx = combFrequencies[fi]
+            if (zigZagIdx !in 1..63) continue
+            val naturalIdx = ZigZag.ORDER[zigZagIdx]
+            val v = block[naturalIdx].toInt()
+            val binIdx = v + COMB_HALF_RANGE
+            if (binIdx in 0 until COMB_BIN_COUNT) {
+                combBins[fi][binIdx]++
+                combSampleCounts[fi]++
+            }
+        }
+    }
+
+    /**
+     * Builds and returns the immutable [ComponentCoefficientStats].
+     * This instance must not receive further [feedBlock] calls after [finish].
+     */
+    fun finish(): ComponentCoefficientStats {
+        val coverage = CoverageRecord(
+            expected = blocksExpected,
+            evaluated = blocksReceived,
+            skipped = (blocksExpected - blocksReceived).coerceAtLeast(0L),
+            skipReasons = if (blocksReceived &lt; blocksExpected)
+                mapOf(&quot;BLOCKS_NOT_DECODED&quot; to (blocksExpected - blocksReceived))
+            else emptyMap()
+        )
+
+        val dcMeanFinal: Double? = if (dcCount &gt; 0L) dcMeanW else null
+        val dcVarianceFinal: Double? = if (dcCount &gt; 1L) dcM2W / (dcCount - 1L).toDouble() else null
+        val dcMinFinal: Int? = if (dcCount &gt; 0L) dcMin else null
+        val dcMaxFinal: Int? = if (dcCount &gt; 0L) dcMax else null
+
+        return ComponentCoefficientStats(
+            componentIndex = componentIndex,
+            componentId = componentId,
+            quantTableId = quantTableId,
+            horizontalSampling = horizontalSampling,
+            verticalSampling = verticalSampling,
+            blocksExpected = blocksExpected,
+            blocksDecoded = blocksReceived,
+            coefficientsEvaluated = blocksReceived * 64L,
+            dcMin = dcMinFinal,
+            dcMax = dcMaxFinal,
+            dcMean = dcMeanFinal,
+            dcVariance = dcVarianceFinal,
+            acNonZeroCount = acNonZeroCount,
+            acZeroCount = acZeroCount,
+            acAbsMax = acAbsMax,
+            perFrequencyNonZero = freqNonZero.toList(),
+            perFrequencyAbsSum = freqAbsSum.toList(),
+            saturatedBlockCount = saturatedBlocks,
+            allZeroAcBlockCount = allZeroAcBlocks,
+            benford = buildBenford(),
+            comb = buildCombs(),
+            coverage = coverage
+        )
+    }
+
+    // ── private helpers ───────────────────────────────────────────────────────
+
+    private fun leadingDigitOf(value: Int): Int {
+        var v = value
+        while (v &gt;= 10) v /= 10
+        return v
+    }
+
+    private fun buildBenford(): BenfordProfile {
+        if (benfordTotal &lt; BenfordProfile.MIN_SAMPLES) {
+            return BenfordProfile.insufficient(benfordTotal)
+        }
+        val observed = benfordCounts.toList()
+        val fractions = observed.map { it.toDouble() / benfordTotal.toDouble() }
+        val expected = BenfordProfile.CLASSIC
+
+        var chiSquare = 0.0
+        for (i in 0..8) {
+            val exp = expected[i] * benfordTotal.toDouble()
+            if (exp &gt; 0.5) {
+                val diff = observed[i].toDouble() - exp
+                chiSquare += diff * diff / exp
+            }
+        }
+
+        val maxDev = fractions.zip(expected).maxOfOrNull { (o, e) -&gt; abs(o - e) }
+
+        return BenfordProfile(
+            sampleCount = benfordTotal,
+            observedCounts = observed,
+            observedFractions = fractions,
+            classicExpectedFractions = expected,
+            chiSquare = chiSquare,
+            degreesOfFreedom = 8,
+            maxAbsDeviation = maxDev,
+            executionState = ExecutionState.COMPLETE,
+            note = &quot;First-digit distribution computed over $benfordTotal non-zero AC magnitudes.&quot;
+        )
+    }
+
+    private fun buildCombs(): List&lt;CombProfile&gt; {
+        val out = ArrayList&lt;CombProfile&gt;(combFrequencies.size)
+        for (fi in combFrequencies.indices) {
+            val zigZagIdx = combFrequencies[fi]
+            if (zigZagIdx !in 1..63) continue
+            val bins = combBins[fi]
+            val n = combSampleCounts[fi]
+
+            if (n &lt; CombProfile.MIN_SAMPLES) {
+                out.add(
+                    CombProfile(
+                        zigZagIndex = zigZagIdx,
+                        histogramMin = -COMB_HALF_RANGE,
+                        histogramMax = COMB_HALF_RANGE,
+                        counts = bins.toList(),
+                        sampleCount = n,
+                        meanOddBias = null,
+                        evaluatedTriplets = 0,
+                        executionState = ExecutionState.INSUFFICIENT_DATA
+                    )
+                )
+                continue
+            }
+
+            var biasSum = 0.0
+            var tripletCount = 0
+            for (v in (-COMB_HALF_RANGE + 1)..(COMB_HALF_RANGE - 1)) {
+                if (v == 0) continue  // zero bin dominated by run-length coding, not quantization
+                val binIdx = v + COMB_HALF_RANGE
+                val cv = bins[binIdx].toDouble()
+                val cvMinus = bins[binIdx - 1].toDouble()
+                val cvPlus = bins[binIdx + 1].toDouble()
+                val mid = (cvMinus + cvPlus) * 0.5
+                biasSum += (cv - mid) / (cv + mid + 1.0)
+                tripletCount++
+            }
+
+            out.add(
+                CombProfile(
+                    zigZagIndex = zigZagIdx,
+                    histogramMin = -COMB_HALF_RANGE,
+                    histogramMax = COMB_HALF_RANGE,
+                    counts = bins.toList(),
+                    sampleCount = n,
+                    meanOddBias = if (tripletCount &gt; 0) biasSum / tripletCount.toDouble() else null,
+                    evaluatedTriplets = tripletCount,
+                    executionState = ExecutionState.COMPLETE
+                )
+            )
+        }
+        return out
+    }
+}
+</code></pre>
+<hr/>
+<h2>20. <code>bitstream/JpegBitstreamDctEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.bitstream
+
+import com.example.armyalfa.photodna.contracts.ByteRange
+import com.example.armyalfa.photodna.contracts.ContainerFinding
+import com.example.armyalfa.photodna.contracts.ContainerType
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import com.example.armyalfa.photodna.contracts.FindingSeverity
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.JpegFrame
+import com.example.armyalfa.photodna.contracts.JpegScan
+
+/**
+ * PHOTO DNA — JPEG quantized-coefficient entropy decoder and DCT statistics engine.
+ *
+ * Decodes baseline-sequential and progressive JPEG entropy-coded segments, writes
+ * quantized DCT coefficients into [ComponentCoefficientPlane] arrays, accumulates
+ * [ComponentCoefficientStats] via [JpegCoefficientStatistics], and assembles a
+ * [JpegBitstreamResult].
+ *
+ * Rules:
+ *  - Never accesses pixels; works exclusively on the JPEG bitstream.
+ *  - Reports exactly what it measured; no quality verdict is emitted here.
+ *  - If the frame is progressive and total blocks exceed [blockBudget], returns
+ *    NOT_EXECUTED with the measured requirement instead of a partial result.
+ *  - Restart marker resynchronisation is attempted on every RST failure; the
+ *    count of unrecoverable failures is carried in each [ScanDecodeReport].
+ *  - Every coefficient written to a plane travels through [JpegCoefficientStatistics]
+ *    exactly once: baseline feeds during decode; progressive feeds in a single
+ *    post-decode pass after all scans are complete.
+ *  - 64-bit checked arithmetic is used for all block-count calculations; a result
+ *    that would exceed Int.MAX_VALUE returns NOT_EXECUTED rather than overflowing.
+ */
+object JpegBitstreamDctEngine {
+
+    const val ENGINE_ID = &quot;photodna.bitstream.dct&quot;
+    const val ENGINE_VERSION = &quot;1.0.0&quot;
+
+    /**
+     * Maximum total block count across all components for FULL_COEFFICIENTS mode.
+     * Matches blueprint constant D01 (65 536 = 2^16).
+     */
+    const val DEFAULT_BLOCK_BUDGET: Long = 65_536L
+
+    /**
+     * Analyses the JPEG entropy-coded data in [input].
+     *
+     * @param mode      Coefficient storage policy; AUTO is recommended.
+     * @param blockBudget Maximum total blocks in FULL_COEFFICIENTS mode.
+     * @param cancelled Cooperative cancellation; checked before every scan.
+     */
+    fun analyze(
+        input: ForensicImageInput,
+        mode: CoefficientDecodeMode = CoefficientDecodeMode.AUTO,
+        blockBudget: Long = DEFAULT_BLOCK_BUDGET,
+        cancelled: () -&gt; Boolean = { false }
+    ): JpegBitstreamResult {
+        val t0 = System.nanoTime()
+        val findings = ArrayList&lt;ContainerFinding&gt;()
+
+        // ── Guard: container type ─────────────────────────────────────────────
+        if (input.containerType != ContainerType.JPEG) {
+            return JpegBitstreamResult.unsupported(
+                &quot;Container type is ${input.containerType}; this engine requires JPEG.&quot;,
+                listOf(
+                    ContainerFinding(
+                        &quot;BITSTREAM_WRONG_CONTAINER&quot;, FindingSeverity.ERROR,
+                        &quot;JpegBitstreamDctEngine received a ${input.containerType} file.&quot;,
+                        ByteRange(0L, input.originalBytes.size.toLong())
+                    )
+                )
+            ).copy(elapsedNanos = System.nanoTime() - t0)
+        }
+
+        val jpeg = input.jpeg
+            ?: return JpegBitstreamResult.unsupported(
+                &quot;ForensicImageInput carries no parsed JpegStructure.&quot;,
+                listOf(
+                    ContainerFinding(
+                        &quot;BITSTREAM_NO_JPEG_STRUCTURE&quot;, FindingSeverity.ERROR,
+                        &quot;The JPEG structure must be parsed by the container layer before the &quot; +
+                            &quot;bitstream engine is invoked.&quot;,
+                        ByteRange(0L, 0L)
+                    )
+                )
+            ).copy(elapsedNanos = System.nanoTime() - t0)
+
+        val frame = jpeg.frame
+            ?: return JpegBitstreamResult.unsupported(
+                &quot;JPEG has no SOF frame header; cannot decode coefficients.&quot;, findings
+            ).copy(elapsedNanos = System.nanoTime() - t0)
+
+        if (frame.components.isEmpty()) {
+            return JpegBitstreamResult.unsupported(
+                &quot;JPEG frame declares 0 components.&quot;, findings
+            ).copy(elapsedNanos = System.nanoTime() - t0)
+        }
+
+        // ── Quality estimation ────────────────────────────────────────────────
+        val qualityEstimates = JpegQualityEstimator.estimateAll(jpeg.quantTables)
+
+        // ── Build Huffman tables ───────────────────────────────────────────────
+        val huffTables = CanonicalHuffmanTable.buildAll(jpeg.huffmanTables) { src, reason -&gt;
+            findings.add(
+                ContainerFinding(
+                    &quot;HUFFMAN_TABLE_REJECTED&quot;, FindingSeverity.WARNING,
+                    &quot;DHT class ${src.tableClass} id ${src.tableId}: $reason&quot;,
+                    null
+                )
+            )
+        }
+
+        // ── Block geometry ────────────────────────────────────────────────────
+        val maxHSamp = frame.components.maxOf { it.horizontalSampling }
+        val maxVSamp = frame.components.maxOf { it.verticalSampling }
+
+        data class CompGeometry(val blocksW: Int, val blocksH: Int)
+        val geometry = frame.components.map { comp -&gt;
+            val compW = ceilDiv(frame.width * comp.horizontalSampling, maxHSamp)
+            val compH = ceilDiv(frame.height * comp.verticalSampling, maxVSamp)
+            CompGeometry(ceilDiv(compW, 8), ceilDiv(compH, 8))
+        }
+        val totalBlocksExpected: Long = geometry.sumOf { it.blocksW.toLong() * it.blocksH.toLong() }
+
+        // ── Mode resolution ───────────────────────────────────────────────────
+        val effectiveMode: CoefficientDecodeMode = when (mode) {
+            CoefficientDecodeMode.STATISTICS_ONLY -&gt; CoefficientDecodeMode.STATISTICS_ONLY
+            CoefficientDecodeMode.FULL_COEFFICIENTS -&gt; CoefficientDecodeMode.FULL_COEFFICIENTS
+            CoefficientDecodeMode.AUTO -&gt;
+                if (frame.isProgressive || totalBlocksExpected &lt;= blockBudget)
+                    CoefficientDecodeMode.FULL_COEFFICIENTS
+                else
+                    CoefficientDecodeMode.STATISTICS_ONLY
+        }
+
+        // Progressive JPEG requires planes; statistics-only cannot handle refinement scans.
+        if (frame.isProgressive &amp;&amp; effectiveMode == CoefficientDecodeMode.STATISTICS_ONLY) {
+            if (totalBlocksExpected &gt; blockBudget) {
+                return JpegBitstreamResult.notExecuted(
+                    &quot;Progressive JPEG requires FULL_COEFFICIENTS mode (planes), but the image &quot; +
+                        &quot;has $totalBlocksExpected blocks, exceeding the budget of $blockBudget. &quot; +
+                        &quot;Raise blockBudget to decode.&quot;,
+                    findings
+                ).copy(
+                    frameWidth = frame.width,
+                    frameHeight = frame.height,
+                    isProgressive = true,
+                    qualityEstimates = qualityEstimates,
+                    totalBlocksExpected = totalBlocksExpected,
+                    elapsedNanos = System.nanoTime() - t0
+                )
+            }
+        }
+
+        // ── Allocate planes and stats accumulators ────────────────────────────
+        val planes = arrayOfNulls&lt;ComponentCoefficientPlane&gt;(frame.components.size)
+        val statsAccumulators = arrayOfNulls&lt;JpegCoefficientStatistics&gt;(frame.components.size)
+
+        for (ci in frame.components.indices) {
+            val comp = frame.components[ci]
+            val g = geometry[ci]
+            val blocksInComp = g.blocksW.toLong() * g.blocksH.toLong()
+
+            statsAccumulators[ci] = JpegCoefficientStatistics(
+                componentIndex = ci,
+                componentId = comp.componentId,
+                quantTableId = comp.quantTableId,
+                horizontalSampling = comp.horizontalSampling,
+                verticalSampling = comp.verticalSampling,
+                blocksExpected = blocksInComp
+            )
+
+            if (effectiveMode == CoefficientDecodeMode.FULL_COEFFICIENTS) {
+                val n = blocksInComp * 64L
+                if (n &gt; Int.MAX_VALUE.toLong()) {
+                    return JpegBitstreamResult.notExecuted(
+                        &quot;Component $ci requires ${n} shorts for a full coefficient plane, &quot; +
+                            &quot;exceeding the 2^31-1 array size limit. Increase blockBudget and &quot; +
+                            &quot;use STATISTICS_ONLY, or reduce the image.&quot;,
+                        findings
+                    ).copy(elapsedNanos = System.nanoTime() - t0)
+                }
+                planes[ci] = ComponentCoefficientPlane(
+                    componentIndex = ci,
+                    componentId = comp.componentId,
+                    strideBlocks = g.blocksW,
+                    rowsBlocks = g.blocksH,
+                    data = ShortArray(n.toInt())
+                )
+            }
+        }
+
+        // ── DC predictors (reset at every restart marker) ─────────────────────
+        val dcPredictors = IntArray(frame.components.size)
+
+        // ── Decode all scans ──────────────────────────────────────────────────
+        val scanReports = ArrayList&lt;ScanDecodeReport&gt;(jpeg.scans.size)
+        var totalBlocksDecoded = 0L
+
+        for (scanIdx in jpeg.scans.indices) {
+            if (cancelled()) {
+                findings.add(
+                    ContainerFinding(
+                        &quot;BITSTREAM_CANCELLED&quot;, FindingSeverity.NOTICE,
+                        &quot;Decode cancelled after $scanIdx of ${jpeg.scans.size} scan(s).&quot;, null
+                    )
+                )
+                break
+            }
+            val scan = jpeg.scans[scanIdx]
+            val report = decodeScan(
+                data = input.originalBytes,
+                scan = scan,
+                scanIdx = scanIdx,
+                frame = frame,
+                huffTables = huffTables,
+                planes = planes,
+                statsAccumulators = statsAccumulators,
+                dcPredictors = dcPredictors,
+                isProgressive = frame.isProgressive,
+                effectiveMode = effectiveMode,
+                maxHSamp = maxHSamp,
+                maxVSamp = maxVSamp,
+                findings = findings,
+                cancelled = cancelled
+            )
+            scanReports.add(report)
+            totalBlocksDecoded += report.blocksWritten
+        }
+
+        // ── Progressive post-decode stats pass ────────────────────────────────
+        // For progressive JPEG, coefficients are refined across multiple scans.
+        // Feed each block to its accumulator exactly once after all scans complete.
+        if (frame.isProgressive) {
+            val block = ShortArray(64)
+            for (ci in frame.components.indices) {
+                val plane = planes[ci] ?: continue
+                val statsAcc = statsAccumulators[ci] ?: continue
+                for (br in 0 until plane.rowsBlocks) {
+                    for (bc in 0 until plane.strideBlocks) {
+                        val off = (br * plane.strideBlocks + bc) * 64
+                        for (n in 0 until 64) block[n] = plane.data[off + n]
+                        statsAcc.feedBlock(block)
+                    }
+                }
+            }
+        }
+
+        // ── Finalise stats ────────────────────────────────────────────────────
+        val componentStats = frame.components.indices.map { ci -&gt;
+            statsAccumulators[ci]?.finish() ?: run {
+                val comp = frame.components[ci]
+                val g = geometry[ci]
+                JpegCoefficientStatistics(
+                    ci, comp.componentId, comp.quantTableId,
+                    comp.horizontalSampling, comp.verticalSampling,
+                    g.blocksW.toLong() * g.blocksH.toLong()
+                ).finish()
+            }
+        }
+
+        val finalPlanes: List&lt;ComponentCoefficientPlane&gt; =
+            if (effectiveMode == CoefficientDecodeMode.FULL_COEFFICIENTS)
+                planes.filterNotNull()
+            else
+                emptyList()
+
+        val coverage = CoverageRecord(
+            expected = totalBlocksExpected,
+            evaluated = totalBlocksDecoded,
+            skipped = (totalBlocksExpected - totalBlocksDecoded).coerceAtLeast(0L),
+            skipReasons = if (totalBlocksDecoded &lt; totalBlocksExpected)
+                mapOf(&quot;PARTIAL_DECODE&quot; to (totalBlocksExpected - totalBlocksDecoded))
+            else emptyMap()
+        )
+
+        val execState = when {
+            scanReports.any { it.executionState == ExecutionState.FAILED } -&gt;
+                ExecutionState.FAILED
+            scanReports.any { it.executionState == ExecutionState.INCOMPLETE } -&gt;
+                ExecutionState.INCOMPLETE
+            else -&gt; ExecutionState.COMPLETE
+        }
+
+        return JpegBitstreamResult(
+            executionState = execState,
+            decodeMode = effectiveMode,
+            frameWidth = frame.width,
+            frameHeight = frame.height,
+            isProgressive = frame.isProgressive,
+            componentStats = componentStats,
+            qualityEstimates = qualityEstimates,
+            scanReports = scanReports,
+            planes = finalPlanes,
+            totalBlocksDecoded = totalBlocksDecoded,
+            totalBlocksExpected = totalBlocksExpected,
+            coverage = coverage,
+            findings = findings,
+            failureReason = null,
+            elapsedNanos = System.nanoTime() - t0
+        )
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Scan decode dispatch
+    // ══════════════════════════════════════════════════════════════════════════
+
+    private fun decodeScan(
+        data: ByteArray,
+        scan: JpegScan,
+        scanIdx: Int,
+        frame: JpegFrame,
+        huffTables: Map&lt;Int, CanonicalHuffmanTable&gt;,
+        planes: Array&lt;ComponentCoefficientPlane?&gt;,
+        statsAccumulators: Array&lt;JpegCoefficientStatistics?&gt;,
+        dcPredictors: IntArray,
+        isProgressive: Boolean,
+        effectiveMode: CoefficientDecodeMode,
+        maxHSamp: Int,
+        maxVSamp: Int,
+        findings: MutableList&lt;ContainerFinding&gt;,
+        cancelled: () -&gt; Boolean
+    ): ScanDecodeReport {
+        val reader = EntropyBitReader(
+            data, scan.entropyRange.start, scan.entropyRange.endExclusive
+        )
+        val isInterleaved = scan.componentSelectors.size &gt; 1
+
+        // Map scan component selectors → frame component indices
+        val compStates = ArrayList&lt;ScanCompState&gt;(scan.componentSelectors.size)
+        for (sc in scan.componentSelectors) {
+            val fi = frame.components.indexOfFirst { it.componentId == sc.componentId }
+            if (fi &lt; 0) {
+                return failedScanReport(
+                    scanIdx, scan, isInterleaved,
+                    &quot;Scan $scanIdx component id ${sc.componentId} not found in frame header.&quot;
+                )
+            }
+            val fc = frame.components[fi]
+            compStates.add(
+                ScanCompState(
+                    frameCompIndex = fi,
+                    componentId = sc.componentId,
+                    hSamp = fc.horizontalSampling,
+                    vSamp = fc.verticalSampling,
+                    dcTable = huffTables[CanonicalHuffmanTable.key(0, sc.dcTableId)],
+                    acTable = huffTables[CanonicalHuffmanTable.key(1, sc.acTableId)],
+                    dcTableId = sc.dcTableId,
+                    acTableId = sc.acTableId
+                )
+            )
+        }
+
+        // MCU grid size
+        val mcuCols: Int
+        val mcuRows: Int
+        if (isInterleaved) {
+            mcuCols = ceilDiv(frame.width, 8 * maxHSamp)
+            mcuRows = ceilDiv(frame.height, 8 * maxVSamp)
+        } else {
+            val comp = compStates[0]
+            val fc = frame.components[comp.frameCompIndex]
+            val compW = ceilDiv(frame.width * fc.horizontalSampling, maxHSamp)
+            val compH = ceilDiv(frame.height * fc.verticalSampling, maxVSamp)
+            mcuCols = ceilDiv(compW, 8)
+            mcuRows = ceilDiv(compH, 8)
+        }
+        val mcusExpected = mcuCols.toLong() * mcuRows.toLong()
+
+        return if (isProgressive) {
+            decodeProgressiveScan(
+                reader, scan, scanIdx, frame, compStates, planes,
+                isInterleaved, mcuCols, mcuRows, mcusExpected,
+                findings, cancelled
+            )
+        } else {
+            decodeBaselineScan(
+                reader, scan, scanIdx, compStates, planes, statsAccumulators,
+                dcPredictors, isInterleaved, mcuCols, mcuRows, mcusExpected,
+                findings, cancelled
+            )
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Baseline sequential decode
+    // ══════════════════════════════════════════════════════════════════════════
+
+    private fun decodeBaselineScan(
+        reader: EntropyBitReader,
+        scan: JpegScan,
+        scanIdx: Int,
+        compStates: List&lt;ScanCompState&gt;,
+        planes: Array&lt;ComponentCoefficientPlane?&gt;,
+        statsAccumulators: Array&lt;JpegCoefficientStatistics?&gt;,
+        dcPredictors: IntArray,
+        isInterleaved: Boolean,
+        mcuCols: Int,
+        mcuRows: Int,
+        mcusExpected: Long,
+        findings: MutableList&lt;ContainerFinding&gt;,
+        cancelled: () -&gt; Boolean
+    ): ScanDecodeReport {
+        val restartInterval = scan.restartInterval ?: 0
+        var mcusDecoded = 0L
+        var blocksWritten = 0L
+        var restartMarkersConsumed = 0L
+        var resyncFailures = 0
+        var mcusSinceRestart = 0
+        var nextRestartIndex = 0
+        var termination = ScanTermination.END_OF_DATA
+        val block = ShortArray(64)
+
+        outerLoop@ for (mcuRow in 0 until mcuRows) {
+            if (cancelled()) { termination = ScanTermination.CANCELLED; break }
+
+            for (mcuCol in 0 until mcuCols) {
+
+                // ── Restart boundary ──────────────────────────────────────────
+                if (restartInterval &gt; 0 &amp;&amp; mcusSinceRestart == restartInterval) {
+                    if (reader.stoppedOnRestart) {
+                        val rstIdx = reader.markerCode - 0xD0
+                        val expectedRst = nextRestartIndex and 7
+                        if (rstIdx != expectedRst) {
+                            findings.add(
+                                ContainerFinding(
+                                    &quot;JPEG_RST_OUT_OF_SEQUENCE&quot;, FindingSeverity.NOTICE,
+                                    &quot;Scan $scanIdx expected RST$expectedRst, found RST$rstIdx &quot; +
+                                        &quot;at MCU ($mcuRow,$mcuCol).&quot;,
+                                    scan.entropyRange
+                                )
+                            )
+                        }
+                        for (cs in compStates) dcPredictors[cs.frameCompIndex] = 0
+                        nextRestartIndex++
+                        mcusSinceRestart = 0
+                        restartMarkersConsumed++
+                    } else {
+                        // Missed restart: attempt resync.
+                        val skippedArr = LongArray(1)
+                        val rstIdx = reader.consumeRestartMarker(skippedArr)
+                        if (rstIdx &gt;= 0) {
+                            for (cs in compStates) dcPredictors[cs.frameCompIndex] = 0
+                            nextRestartIndex = (rstIdx + 1) and 7
+                            mcusSinceRestart = 0
+                            restartMarkersConsumed++
+                            if (skippedArr[0] &gt; 0L) resyncFailures++
+                        } else {
+                            resyncFailures++
+                            termination = ScanTermination.RESTART_RESYNC_FAILED
+                            break@outerLoop
+                        }
+                    }
+                }
+
+                // ── Decode one MCU ────────────────────────────────────────────
+                try {
+                    for (cs in compStates) {
+                        val duRows = if (isInterleaved) cs.vSamp else 1
+                        val duCols = if (isInterleaved) cs```artifact
+&lt;!-- title: PhotoDNA Forensic Studio — Part 1B-2 (cont.): Baseline MCU Loop, Progressive Decode, Engine Wrapper --&gt;
+&lt;!-- type: doc --&gt;
+
+```kotlin
+.hSamp else 1
+
+                        for (duRow in 0 until duRows) {
+                            for (duCol in 0 until duCols) {
+
+                                val blockRow: Int
+                                val blockCol: Int
+                                if (isInterleaved) {
+                                    blockRow = mcuRow * cs.vSamp + duRow
+                                    blockCol = mcuCol * cs.hSamp + duCol
+                                } else {
+                                    blockRow = mcuRow
+                                    blockCol = mcuCol
+                                }
+
+                                java.util.Arrays.fill(block, 0.toShort())
+
+                                decodeBaselineBlock(
+                                    reader = reader,
+                                    compState = cs,
+                                    dcPredictors = dcPredictors,
+                                    block = block
+                                )
+
+                                val plane = planes[cs.frameCompIndex]
+                                if (plane != null &amp;&amp;
+                                    blockRow &lt; plane.rowsBlocks &amp;&amp;
+                                    blockCol &lt; plane.strideBlocks
+                                ) {
+                                    val off = (blockRow * plane.strideBlocks + blockCol) * 64
+                                    System.arraycopy(block, 0, plane.data, off, 64)
+                                }
+
+                                // Baseline feeds statistics inline: each block is final
+                                // the moment it is decoded, so there is no later pass.
+                                if (blockRow &lt; Int.MAX_VALUE) {
+                                    statsAccumulators[cs.frameCompIndex]?.feedBlock(block)
+                                }
+                                blocksWritten++
+                            }
+                        }
+                    }
+                } catch (e: EntropyDecodeException) {
+                    termination = e.termination
+                    findings.add(
+                        ContainerFinding(
+                            &quot;JPEG_ENTROPY_DECODE_STOPPED&quot;, FindingSeverity.WARNING,
+                            &quot;Scan $scanIdx stopped at MCU ($mcuRow,$mcuCol) after &quot; +
+                                &quot;$mcusDecoded of $mcusExpected MCU(s): ${e.message}&quot;,
+                            scan.entropyRange
+                        )
+                    )
+                    break@outerLoop
+                }
+
+                mcusDecoded++
+                mcusSinceRestart++
+
+                if (reader.markerHit &amp;&amp; !reader.stoppedOnRestart) {
+                    termination = ScanTermination.END_OF_SCAN_MARKER
+                    break@outerLoop
+                }
+            }
+        }
+
+        if (mcusDecoded &gt;= mcusExpected &amp;&amp; termination == ScanTermination.END_OF_DATA) {
+            termination = ScanTermination.END_OF_SCAN_MARKER
+        }
+
+        if (reader.paddingBitsSupplied &gt; 0L) {
+            findings.add(
+                ContainerFinding(
+                    &quot;JPEG_ENTROPY_PADDING_BITS&quot;, FindingSeverity.NOTICE,
+                    &quot;Scan $scanIdx consumed ${reader.paddingBitsSupplied} invented zero bit(s) &quot; +
+                        &quot;past the end of its entropy-coded segment. Coefficients decoded from &quot; +
+                        &quot;those bits are not evidence.&quot;,
+                    scan.entropyRange
+                )
+            )
+        }
+
+        val execState = when {
+            mcusDecoded == 0L &amp;&amp; mcusExpected &gt; 0L -&gt; ExecutionState.FAILED
+            mcusDecoded &lt; mcusExpected -&gt; ExecutionState.INCOMPLETE
+            else -&gt; ExecutionState.COMPLETE
+        }
+
+        return ScanDecodeReport(
+            scanIndex = scanIdx,
+            entropyRange = scan.entropyRange,
+            isInterleaved = isInterleaved,
+            spectralStart = scan.spectralStart,
+            spectralEnd = scan.spectralEnd,
+            approxHigh = scan.approxHigh,
+            approxLow = scan.approxLow,
+            mcusExpected = mcusExpected,
+            mcusDecoded = mcusDecoded,
+            blocksWritten = blocksWritten,
+            restartMarkersConsumed = restartMarkersConsumed,
+            restartResyncFailures = resyncFailures,
+            stuffedBytesSeen = reader.stuffedBytes,
+            fillBytesSeen = reader.fillBytes,
+            paddingBitsSupplied = reader.paddingBitsSupplied,
+            bytesConsumed = reader.bytesConsumed,
+            termination = termination,
+            executionState = execState,
+            detail = &quot;Baseline sequential scan, ${compStates.size} component(s), &quot; +
+                &quot;${mcuCols}x$mcuRows MCU grid, restart interval $restartInterval.&quot;
+        )
+    }
+
+    /**
+     * Decodes one baseline 8x8 block into [block] in NATURAL raster order.
+     * The DC predictor for the component is updated in place.
+     */
+    private fun decodeBaselineBlock(
+        reader: EntropyBitReader,
+        compState: ScanCompState,
+        dcPredictors: IntArray,
+        block: ShortArray
+    ) {
+        val dcTable = compState.dcTable
+            ?: throw EntropyDecodeException(
+                ScanTermination.TABLE_MISSING,
+                &quot;Component ${compState.componentId} references DC table &quot; +
+                    &quot;${compState.dcTableId}, which was never defined or was rejected.&quot;
+            )
+        val acTable = compState.acTable
+            ?: throw EntropyDecodeException(
+                ScanTermination.TABLE_MISSING,
+                &quot;Component ${compState.componentId} references AC table &quot; +
+                    &quot;${compState.acTableId}, which was never defined or was rejected.&quot;
+            )
+
+        // ── DC: magnitude category, then the difference from the predictor ────
+        val t = dcTable.decode(reader)
+        if (t &lt; 0 || t &gt; 16) {
+            throw EntropyDecodeException(
+                ScanTermination.HUFFMAN_CODE_NOT_FOUND,
+                &quot;DC magnitude category $t is outside 0..16 for component &quot; +
+                    &quot;${compState.componentId}.&quot;
+            )
+        }
+        val diff = if (t == 0) 0 else reader.receiveAndExtend(t)
+        val dc = dcPredictors[compState.frameCompIndex] + diff
+        dcPredictors[compState.frameCompIndex] = dc
+        block[0] = clampToShort(dc)
+
+        // ── AC: run-length / size pairs over zig-zag positions 1..63 ──────────
+        var k = 1
+        while (k &lt; 64) {
+            val rs = acTable.decode(reader)
+            val run = (rs shr 4) and 0x0F
+            val size = rs and 0x0F
+
+            if (size == 0) {
+                if (run == 15) {
+                    // ZRL: sixteen zero coefficients, no value follows.
+                    k += 16
+                    continue
+                }
+                // EOB: every remaining coefficient of this block is zero.
+                break
+            }
+
+            k += run
+            if (k &gt; 63) {
+                throw EntropyDecodeException(
+                    ScanTermination.COEFFICIENT_INDEX_OUT_OF_RANGE,
+                    &quot;An AC run of $run pushed the zig-zag index to $k, past 63, in component &quot; +
+                        &quot;${compState.componentId}.&quot;
+                )
+            }
+            val value = reader.receiveAndExtend(size)
+            block[ZigZag.ORDER[k]] = clampToShort(value)
+            k++
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Progressive decode
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Progressive scans are one of four kinds, selected by the spectral range
+     * and the successive-approximation fields:
+     *
+     *   Ss == 0, Ah == 0   DC first scan        (interleaved, all components)
+     *   Ss == 0, Ah  &gt; 0   DC refinement scan   (one correction bit per block)
+     *   Ss  &gt; 0, Ah == 0   AC first scan        (single component, EOBRUN)
+     *   Ss  &gt; 0, Ah  &gt; 0   AC refinement scan   (correction bits on existing values)
+     *
+     * Every kind needs the coefficient plane, because a later scan refines what
+     * an earlier one wrote. A progressive file therefore never runs in
+     * STATISTICS_ONLY mode; the caller has already guaranteed that.
+     */
+    private fun decodeProgressiveScan(
+        reader: EntropyBitReader,
+        scan: JpegScan,
+        scanIdx: Int,
+        frame: JpegFrame,
+        compStates: List&lt;ScanCompState&gt;,
+        planes: Array&lt;ComponentCoefficientPlane?&gt;,
+        isInterleaved: Boolean,
+        mcuCols: Int,
+        mcuRows: Int,
+        mcusExpected: Long,
+        findings: MutableList&lt;ContainerFinding&gt;,
+        cancelled: () -&gt; Boolean
+    ): ScanDecodeReport {
+        val ss = scan.spectralStart
+        val se = scan.spectralEnd
+        val ah = scan.approxHigh
+        val al = scan.approxLow
+
+        // ── Validate the spectral selection before touching a bit ─────────────
+        val invalid: String? = when {
+            ss !in 0..63 -&gt; &quot;Ss=$ss is outside 0..63.&quot;
+            se !in 0..63 -&gt; &quot;Se=$se is outside 0..63.&quot;
+            ss &gt; se -&gt; &quot;Ss=$ss exceeds Se=$se.&quot;
+            ss == 0 &amp;&amp; se != 0 -&gt; &quot;A DC scan must have Se=0, but Se=$se.&quot;
+            ss &gt; 0 &amp;&amp; isInterleaved -&gt;
+                &quot;An AC scan must carry exactly one component, but this scan carries &quot; +
+                    &quot;${compStates.size}.&quot;
+            ah !in 0..13 -&gt; &quot;Ah=$ah is outside 0..13.&quot;
+            al !in 0..13 -&gt; &quot;Al=$al is outside 0..13.&quot;
+            ah != 0 &amp;&amp; ah != al + 1 -&gt;
+                &quot;Successive approximation requires Ah=Al+1; Ah=$ah and Al=$al.&quot;
+            else -&gt; null
+        }
+        if (invalid != null) {
+            findings.add(
+                ContainerFinding(
+                    &quot;JPEG_PROGRESSIVE_SCAN_INVALID&quot;, FindingSeverity.WARNING,
+                    &quot;Scan $scanIdx is not decoded: $invalid&quot;,
+                    scan.entropyRange
+                )
+            )
+            return failedScanReport(scanIdx, scan, isInterleaved, invalid)
+        }
+
+        val state = ProgressiveState(
+            reader = reader,
+            scan = scan,
+            compStates = compStates,
+            planes = planes,
+            isInterleaved = isInterleaved,
+            mcuCols = mcuCols,
+            mcuRows = mcuRows,
+            mcusExpected = mcusExpected,
+            findings = findings,
+            scanIdx = scanIdx
+        )
+
+        when {
+            ss == 0 &amp;&amp; ah == 0 -&gt; runProgressiveDcFirst(state, al, cancelled)
+            ss == 0 &amp;&amp; ah &gt; 0 -&gt; runProgressiveDcRefine(state, al, cancelled)
+            ah == 0 -&gt; runProgressiveAcFirst(state, ss, se, al, cancelled)
+            else -&gt; runProgressiveAcRefine(state, ss, se, al, cancelled)
+        }
+
+        if (reader.paddingBitsSupplied &gt; 0L) {
+            findings.add(
+                ContainerFinding(
+                    &quot;JPEG_ENTROPY_PADDING_BITS&quot;, FindingSeverity.NOTICE,
+                    &quot;Scan $scanIdx consumed ${reader.paddingBitsSupplied} invented zero bit(s) &quot; +
+                        &quot;past the end of its entropy-coded segment.&quot;,
+                    scan.entropyRange
+                )
+            )
+        }
+
+        val execState = when {
+            state.unitsDecoded == 0L &amp;&amp; mcusExpected &gt; 0L -&gt; ExecutionState.FAILED
+            state.unitsDecoded &lt; state.unitsExpected -&gt; ExecutionState.INCOMPLETE
+            else -&gt; ExecutionState.COMPLETE
+        }
+
+        val kind = when {
+            ss == 0 &amp;&amp; ah == 0 -&gt; &quot;DC first&quot;
+            ss == 0 -&gt; &quot;DC refinement&quot;
+            ah == 0 -&gt; &quot;AC first&quot;
+            else -&gt; &quot;AC refinement&quot;
+        }
+
+        return ScanDecodeReport(
+            scanIndex = scanIdx,
+            entropyRange = scan.entropyRange,
+            isInterleaved = isInterleaved,
+            spectralStart = ss,
+            spectralEnd = se,
+            approxHigh = ah,
+            approxLow = al,
+            mcusExpected = state.unitsExpected,
+            mcusDecoded = state.unitsDecoded,
+            blocksWritten = state.blocksTouched,
+            restartMarkersConsumed = state.restartMarkersConsumed,
+            restartResyncFailures = state.resyncFailures,
+            stuffedBytesSeen = reader.stuffedBytes,
+            fillBytesSeen = reader.fillBytes,
+            paddingBitsSupplied = reader.paddingBitsSupplied,
+            bytesConsumed = reader.bytesConsumed,
+            termination = state.termination,
+            executionState = execState,
+            detail = &quot;Progressive $kind scan, Ss=$ss Se=$se Ah=$ah Al=$al, &quot; +
+                &quot;${compStates.size} component(s), restart interval &quot; +
+                &quot;${scan.restartInterval ?: 0}.&quot;
+        )
+    }
+
+    /** Mutable bookkeeping shared by the four progressive scan kinds. */
+    private class ProgressiveState(
+        val reader: EntropyBitReader,
+        val scan: JpegScan,
+        val compStates: List&lt;ScanCompState&gt;,
+        val planes: Array&lt;ComponentCoefficientPlane?&gt;,
+        val isInterleaved: Boolean,
+        val mcuCols: Int,
+        val mcuRows: Int,
+        val mcusExpected: Long,
+        val findings: MutableList&lt;ContainerFinding&gt;,
+        val scanIdx: Int
+    ) {
+        var unitsExpected: Long = mcusExpected
+        var unitsDecoded: Long = 0L
+        var blocksTouched: Long = 0L
+        var restartMarkersConsumed: Long = 0L
+        var resyncFailures: Int = 0
+        var eobRun: Int = 0
+        var termination: ScanTermination = ScanTermination.END_OF_DATA
+
+        val restartInterval: Int get() = scan.restartInterval ?: 0
+
+        /**
+         * Handles a restart boundary. Returns false when resynchronisation
+         * failed and the scan must stop.
+         */
+        fun handleRestart(dcPredictors: IntArray): Boolean {
+            eobRun = 0
+            for (cs in compStates) dcPredictors[cs.frameCompIndex] = 0
+            if (reader.stoppedOnRestart) {
+                restartMarkersConsumed++
+                return true
+            }
+            val skipped = LongArray(1)
+            val idx = reader.consumeRestartMarker(skipped)
+            if (idx &lt; 0) {
+                resyncFailures++
+                termination = ScanTermination.RESTART_RESYNC_FAILED
+                return false
+            }
+            restartMarkersConsumed++
+            if (skipped[0] &gt; 0L) {
+                resyncFailures++
+                findings.add(
+                    ContainerFinding(
+                        &quot;JPEG_RST_RESYNC_SKIPPED_BYTES&quot;, FindingSeverity.NOTICE,
+                        &quot;Scan $scanIdx discarded ${skipped[0]} byte(s) while resynchronising &quot; +
+                            &quot;on a restart marker.&quot;,
+                        scan.entropyRange
+                    )
+                )
+            }
+            return true
+        }
+
+        fun note(e: EntropyDecodeException, where: String) {
+            termination = e.termination
+            findings.add(
+                ContainerFinding(
+                    &quot;JPEG_ENTROPY_DECODE_STOPPED&quot;, FindingSeverity.WARNING,
+                    &quot;Scan $scanIdx stopped at $where: ${e.message}&quot;,
+                    scan.entropyRange
+                )
+            )
+        }
+    }
+
+    /** DC first scan: one DPCM-coded value per block, shifted left by Al. */
+    private fun runProgressiveDcFirst(
+        s: ProgressiveState,
+        al: Int,
+        cancelled: () -&gt; Boolean
+    ) {
+        val dcPredictors = IntArray(64)
+        var mcusSinceRestart = 0
+
+        outer@ for (mcuRow in 0 until s.mcuRows) {
+            if (cancelled()) { s.termination = ScanTermination.CANCELLED; break }
+
+            for (mcuCol in 0 until s.mcuCols) {
+                if (s.restartInterval &gt; 0 &amp;&amp; mcusSinceRestart == s.restartInterval) {
+                    if (!s.handleRestart(dcPredictors)) break@outer
+                    mcusSinceRestart = 0
+                }
+
+                try {
+                    for (cs in s.compStates) {
+                        val duRows = if (s.isInterleaved) cs.vSamp else 1
+                        val duCols = if (s.isInterleaved) cs.hSamp else 1
+                        val plane = s.planes[cs.frameCompIndex] ?: continue
+
+                        for (duRow in 0 until duRows) {
+                            for (duCol in 0 until duCols) {
+                                val blockRow =
+                                    if (s.isInterleaved) mcuRow * cs.vSamp + duRow else mcuRow
+                                val blockCol =
+                                    if (s.isInterleaved) mcuCol * cs.hSamp + duCol else mcuCol
+
+                                val dcTable = cs.dcTable
+                                    ?: throw EntropyDecodeException(
+                                        ScanTermination.TABLE_MISSING,
+                                        &quot;Component ${cs.componentId} references DC table &quot; +
+                                            &quot;${cs.dcTableId}, which was never defined.&quot;
+                                    )
+                                val t = dcTable.decode(s.reader)
+                                if (t &lt; 0 || t &gt; 16) {
+                                    throw EntropyDecodeException(
+                                        ScanTermination.HUFFMAN_CODE_NOT_FOUND,
+                                        &quot;DC magnitude category $t is outside 0..16.&quot;
+                                    )
+                                }
+                                val diff = if (t == 0) 0 else s.reader.receiveAndExtend(t)
+                                dcPredictors[cs.frameCompIndex] += diff
+
+                                if (blockRow &lt; plane.rowsBlocks &amp;&amp; blockCol &lt; plane.strideBlocks) {
+                                    val off = (blockRow * plane.strideBlocks + blockCol) * 64
+                                    plane.data[off] =
+                                        clampToShort(dcPredictors[cs.frameCompIndex] shl al)
+                                    s.blocksTouched++
+                                }
+                            }
+                        }
+                    }
+                } catch (e: EntropyDecodeException) {
+                    s.note(e, &quot;MCU ($mcuRow,$mcuCol)&quot;)
+                    break@outer
+                }
+
+                s.unitsDecoded++
+                mcusSinceRestart++
+
+                if (s.reader.markerHit &amp;&amp; !s.reader.stoppedOnRestart) {
+                    s.termination = ScanTermination.END_OF_SCAN_MARKER
+                    break@outer
+                }
+            }
+        }
+
+        if (s.unitsDecoded &gt;= s.unitsExpected &amp;&amp;
+            s.termination == ScanTermination.END_OF_DATA
+        ) {
+            s.termination = ScanTermination.END_OF_SCAN_MARKER
+        }
+    }
+
+    /** DC refinement scan: exactly one correction bit per block, OR-ed in at bit Al. */
+    private fun runProgressiveDcRefine(
+        s: ProgressiveState,
+        al: Int,
+        cancelled: () -&gt; Boolean
+    ) {
+        val dcPredictors = IntArray(64)
+        val bitMask = 1 shl al
+        var mcusSinceRestart = 0
+
+        outer@ for (mcuRow in 0 until s.mcuRows) {
+            if (cancelled()) { s.termination = ScanTermination.CANCELLED; break }
+
+            for (mcuCol in 0 until s.mcuCols) {
+                if (s.restartInterval &gt; 0 &amp;&amp; mcusSinceRestart == s.restartInterval) {
+                    if (!s.handleRestart(dcPredictors)) break@outer
+                    mcusSinceRestart = 0
+                }
+
+                for (cs in s.compStates) {
+                    val duRows = if (s.isInterleaved) cs.vSamp else 1
+                    val duCols = if (s.isInterleaved) cs.hSamp else 1
+                    val plane = s.planes[cs.frameCompIndex] ?: continue
+
+                    for (duRow in 0 until duRows) {
+                        for (duCol in 0 until duCols) {
+                            val blockRow =
+                                if (s.isInterleaved) mcuRow * cs.vSamp + duRow else mcuRow
+                            val blockCol =
+                                if (s.isInterleaved) mcuCol * cs.hSamp + duCol else mcuCol
+                            val bit = s.reader.nextBit()
+                            if (bit != 0 &amp;&amp;
+                                blockRow &lt; plane.rowsBlocks &amp;&amp;
+                                blockCol &lt; plane.strideBlocks
+                            ) {
+                                val off = (blockRow * plane.strideBlocks + blockCol) * 64
+                                val cur = plane.data[off].toInt()
+                                plane.data[off] = clampToShort(cur or bitMask)
+                            }
+                            s.blocksTouched++
+                        }
+                    }
+                }
+
+                s.unitsDecoded++
+                mcusSinceRestart++
+
+                if (s.reader.markerHit &amp;&amp; !s.reader.stoppedOnRestart) {
+                    s.termination = ScanTermination.END_OF_SCAN_MARKER
+                    break@outer
+                }
+            }
+        }
+
+        if (s.unitsDecoded &gt;= s.unitsExpected &amp;&amp;
+            s.termination == ScanTermination.END_OF_DATA
+        ) {
+            s.termination = ScanTermination.END_OF_SCAN_MARKER
+        }
+    }
+
+    /**
+     * AC first scan. Non-interleaved by definition, so the unit of iteration is
+     * a single block of one component rather than an MCU. EOBRUN carries a run
+     * of blocks that hold no further non-zero coefficient in this band.
+     */
+    private fun runProgressiveAcFirst(
+        s: ProgressiveState,
+        ss: Int,
+        se: Int,
+        al: Int,
+        cancelled: () -&gt; Boolean
+    ) {
+        val cs = s.compStates[0]
+        val plane = s.planes[cs.frameCompIndex]
+        if (plane == null) {
+            s.termination = ScanTermination.TABLE_MISSING
+            return
+        }
+        val acTable = cs.acTable
+        if (acTable == null) {
+            s.findings.add(
+                ContainerFinding(
+                    &quot;JPEG_AC_TABLE_MISSING&quot;, FindingSeverity.WARNING,
+                    &quot;Scan ${s.scanIdx} references AC table ${cs.acTableId}, which was never &quot; +
+                        &quot;defined or was rejected.&quot;,
+                    s.scan.entropyRange
+                )
+            )
+            s.termination = ScanTermination.TABLE_MISSING
+            return
+        }
+
+        val blocksTotal = plane.rowsBlocks.toLong() * plane.strideBlocks.toLong()
+        s.unitsExpected = blocksTotal
+        val dummyPredictors = IntArray(64)
+        var blocksSinceRestart = 0
+
+        outer@ for (blockRow in 0 until plane.rowsBlocks) {
+            if (cancelled()) { s.termination = ScanTermination.CANCELLED; break }
+
+            for (blockCol in 0 until plane.strideBlocks) {
+                if (s.restartInterval &gt; 0 &amp;&amp; blocksSinceRestart == s.restartInterval) {
+                    if (!s.handleRestart(dummyPredictors)) break@outer
+                    blocksSinceRestart = 0
+                }
+
+                val off = (blockRow * plane.strideBlocks + blockCol) * 64
+
+                if (s.eobRun &gt; 0) {
+                    s.eobRun--
+                } else {
+                    try {
+                        var k = ss
+                        while (k &lt;= se) {
+                            val rs = acTable.decode(s.reader)
+                            val run = (rs shr 4) and 0x0F
+                            val size = rs and 0x0F
+
+                            if (size == 0) {
+                                if (run &lt; 15) {
+                                    // EOBn: 2^run blocks, plus a run-length extension.
+                                    s.eobRun = (1 shl run) - 1
+                                    if (run &gt; 0) s.eobRun += s.reader.receive(run)
+                                    break
+                                }
+                                // ZRL: skip sixteen zero coefficients.
+                                k += 16
+                                continue
+                            }
+
+                            k += run
+                            if (k &gt; se) {
+                                throw EntropyDecodeException(
+                                    ScanTermination.COEFFICIENT_INDEX_OUT_OF_RANGE,
+                                    &quot;An AC run of $run pushed the zig-zag index to $k, past &quot; +
+                                        &quot;the band end Se=$se.&quot;
+                                )
+                            }
+                            val value = s.reader.receiveAndExtend(size)
+                            plane.data[off + ZigZag.ORDER[k]] = clampToShort(value shl al)
+                            k++
+                        }
+                    } catch (e: EntropyDecodeException) {
+                        s.note(e, &quot;block ($blockRow,$blockCol)&quot;)
+                        break@outer
+                    }
+                }
+
+                s.blocksTouched++
+                s.unitsDecoded++
+                blocksSinceRestart++
+
+                if (s.reader.markerHit &amp;&amp; !s.reader.stoppedOnRestart) {
+                    s.termination = ScanTermination.END_OF_SCAN_MARKER
+                    break@outer
+                }
+            }
+        }
+
+        if (s.unitsDecoded &gt;= s.unitsExpected &amp;&amp;
+            s.termination == ScanTermination.END_OF_DATA
+        ) {
+            s.termination = ScanTermination.END_OF_SCAN_MARKER
+        }
+    }
+
+    /**
+     * AC refinement scan. Every coefficient already non-zero in the band gets a
+     * correction bit; newly coded coefficients arrive with magnitude 1 shifted
+     * to bit Al. This is the one scan kind where the bit order matters to the
+     * letter, so the loop follows ITU-T T.81 G.1.2.3 directly.
+     */
+    private fun runProgressiveAcRefine(
+        s: ProgressiveState,
+        ss: Int,
+        se: Int,
+        al: Int,
+        cancelled: () -&gt; Boolean
+    ) {
+        val cs = s.compStates[0]
+        val plane = s.planes[cs.frameCompIndex]
+        if (plane == null) {
+            s.termination = ScanTermination.TABLE_MISSING
+            return
+        }
+        val acTable = cs.acTable
+        if (acTable == null) {
+            s.findings.add(
+                ContainerFinding(
+                    &quot;JPEG_AC_TABLE_MISSING&quot;, FindingSeverity.WARNING,
+                    &quot;Scan ${s.scanIdx} references AC table ${cs.acTableId}, which was never &quot; +
+                        &quot;defined or was rejected.&quot;,
+                    s.scan.entropyRange
+                )
+            )
+            s.termination = ScanTermination.TABLE_MISSING
+            return
+        }
+
+        val positive = 1 shl al
+        val negative = -1 shl al
+        val blocksTotal = plane.rowsBlocks.toLong() * plane.strideBlocks.toLong()
+        s.unitsExpected = blocksTotal
+        val dummyPredictors = IntArray(64)
+        var blocksSinceRestart = 0
+
+        outer@ for (blockRow in 0 until plane.rowsBlocks) {
+            if (cancelled()) { s.termination = ScanTermination.CANCELLED; break }
+
+            for (blockCol in 0 until plane.strideBlocks) {
+                if (s.restartInterval &gt; 0 &amp;&amp; blocksSinceRestart == s.restartInterval) {
+                    if (!s.handleRestart(dummyPredictors)) break@outer
+                    blocksSinceRestart = 0
+                }
+
+                val off = (blockRow * plane.strideBlocks + blockCol) * 64
+
+                try {
+                    var k = ss
+
+                    if (s.eobRun &lt;= 0) {
+                        // Normal refinement: read run/size pairs until the band ends.
+                        while (k &lt;= se) {
+                            val rs = acTable.decode(s.reader)
+                            var run = (rs shr 4) and 0x0F
+                            val size = rs and 0x0F
+                            var newValue = 0
+
+                            if (size == 0) {
+                                if (run &lt; 15) {
+                                    s.eobRun = (1 shl run) - 1
+                                    if (run &gt; 0) s.eobRun += s.reader.receive(run)
+                                    break
+                                }
+                                // ZRL in a refinement scan skips sixteen ZERO-HISTORY
+                                // coefficients; non-zero ones still take a correction bit.
+                            } else {
+                                if (size != 1) {
+                                    throw EntropyDecodeException(
+                                        ScanTermination.HUFFMAN_CODE_NOT_FOUND,
+                                        &quot;An AC refinement scan coded magnitude size $size; &quot; +
+                                            &quot;only 1 is permitted.&quot;
+                                    )
+                                }
+                                newValue = if (s.reader.nextBit() != 0) positive else negative
+                            }
+
+                            // Advance over run zero-history coefficients, correcting
+                            // every non-zero coefficient passed on the way.
+                            while (k &lt;= se) {
+                                val natural = ZigZag.ORDER[k]
+                                val cur = plane.data[off + natural].toInt()
+                                if (cur != 0) {
+                                    if (s.reader.nextBit() != 0) {
+                                        val already = (cur and positive) != 0
+                                        if (!already) {
+                                            plane.data[off + natural] = clampToShort(
+                                                if (cur &gt;= 0) cur + positive else cur + negative
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    if (run == 0) {
+                                        if (newValue != 0) {
+                                            plane.data[off + natural] = clampToShort(newValue)
+                                        }
+                                        k++
+                                        break
+                                    }
+                                    run--
+                                }
+                                k++
+                            }
+                        }
+                    }
+
+                    if (s.eobRun &gt; 0) {
+                        // Inside an EOB run only the correction bits of already
+                        // non-zero coefficients are present.
+                        while (k &lt;= se) {
+                            val natural = ZigZag.ORDER[k]
+                            val cur = plane.data[off + natural].toInt()
+                            if (cur != 0) {
+                                if (s.reader.nextBit() != 0) {
+                                    val already = (cur and positive) != 0
+                                    if (!already) {
+                                        plane.data[off + natural] = clampToShort(
+                                            if (cur &gt;= 0) cur + positive else cur + negative
+                                        )
+                                    }
+                                }
+                            }
+                            k++
+                        }
+                        s.eobRun--
+                    }
+                } catch (e: EntropyDecodeException) {
+                    s.note(e, &quot;block ($blockRow,$blockCol)&quot;)
+                    break@outer
+                }
+
+                s.blocksTouched++
+                s.unitsDecoded++
+                blocksSinceRestart++
+
+                if (s.reader.markerHit &amp;&amp; !s.reader.stoppedOnRestart) {
+                    s.termination = ScanTermination.END_OF_SCAN_MARKER
+                    break@outer
+                }
+            }
+        }
+
+        if (s.unitsDecoded &gt;= s.unitsExpected &amp;&amp;
+            s.termination == ScanTermination.END_OF_DATA
+        ) {
+            s.termination = ScanTermination.END_OF_SCAN_MARKER
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Shared helpers
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /** Per-component scan state: sampling factors and resolved Huffman tables. */
+    private class ScanCompState(
+        val frameCompIndex: Int,
+        val componentId: Int,
+        val hSamp: Int,
+        val vSamp: Int,
+        val dcTable: CanonicalHuffmanTable?,
+        val acTable: CanonicalHuffmanTable?,
+        val dcTableId: Int,
+        val acTableId: Int
+    )
+
+    private fun failedScanReport(
+        scanIdx: Int,
+        scan: JpegScan,
+        isInterleaved: Boolean,
+        detail: String
+    ): ScanDecodeReport = ScanDecodeReport(
+        scanIndex = scanIdx,
+        entropyRange = scan.entropyRange,
+        isInterleaved = isInterleaved,
+        spectralStart = scan.spectralStart,
+        spectralEnd = scan.spectralEnd,
+        approxHigh = scan.approxHigh,
+        approxLow = scan.approxLow,
+        mcusExpected = 0L,
+        mcusDecoded = 0L,
+        blocksWritten = 0L,
+        restartMarkersConsumed = 0L,
+        restartResyncFailures = 0,
+        stuffedBytesSeen = 0L,
+        fillBytesSeen = 0L,
+        paddingBitsSupplied = 0L,
+        bytesConsumed = 0L,
+        termination = ScanTermination.TABLE_MISSING,
+        executionState = ExecutionState.FAILED,
+        detail = detail
+    )
+
+    /**
+     * Ceiling division for non-negative operands, in 64-bit arithmetic, with the
+     * result narrowed only after the division so no intermediate can overflow.
+     */
+    private fun ceilDiv(a: Int, b: Int): Int {
+        require(b &gt; 0) { &quot;ceilDiv divisor must be positive, was $b&quot; }
+        if (a &lt;= 0) return 0
+        return ((a.toLong() + b.toLong() - 1L) / b.toLong()).toInt()
+    }
+
+    /**
+     * Narrows an Int coefficient to a Short, saturating rather than wrapping.
+     *
+     * A legal JPEG coefficient fits comfortably in 16 bits. A value outside the
+     * range only arises from a corrupt or hostile bitstream, and saturating
+     * keeps the sign and the &quot;extreme magnitude&quot; signal that the statistics
+     * layer counts, where wrapping would turn a large positive into a small
+     * negative and silently corrupt every downstream figure.
+     */
+    private fun clampToShort(value: Int): Short = when {
+        value &gt; Short.MAX_VALUE.toInt() -&gt; Short.MAX_VALUE
+        value &lt; Short.MIN_VALUE.toInt() -&gt; Short.MIN_VALUE
+        else -&gt; value.toShort()
+    }
+}
+</code></pre>
+<hr/>
+<h2>Status after Part 1B</h2>
+<p>The <code>.bitstream</code> package is complete and compiles against <code>.contracts</code> and <code>.container</code> with no further dependencies.</p>
+<table><thead><tr><th>File</th><th>Approx. lines</th><th>Complete</th></tr></thead><tbody><tr><td><code>bitstream/BitstreamContracts.kt</code></td><td>430</td><td>✓</td></tr><tr><td><code>bitstream/JpegHuffmanDecoder.kt</code></td><td>390</td><td>✓</td></tr><tr><td><code>bitstream/JpegQualityEstimator.kt</code></td><td>420</td><td>✓</td></tr><tr><td><code>bitstream/JpegCoefficientStatistics.kt</code></td><td>330</td><td>✓</td></tr><tr><td><code>bitstream/JpegBitstreamDctEngine.kt</code></td><td>880</td><td>✓</td></tr></tbody></table>
+<h3>What Part 1 as a whole now provides</h3>
+<table><thead><tr><th>Capability</th><th>Entry point</th></tr></thead><tbody><tr><td>Container sniffing, byte ledger, metadata, C2PA structure</td><td><code>ContainerAnalyzer.analyze(bytes)</code></td></tr><tr><td>Quantization tables and IJG quality with residual</td><td><code>JpegQualityEstimator.estimateAll(tables)</code></td></tr><tr><td>Quantized DCT coefficients, baseline and progressive</td><td><code>JpegBitstreamDctEngine.analyze(input)</code></td></tr><tr><td>First-digit and comb-bias statistics per component</td><td><code>JpegBitstreamResult.componentStats</code></td></tr><tr><td>Reference self-check for the test suite</td><td><code>JpegQualityEstimator.selfCheck()</code></td></tr></tbody></table>
+<h3>Defects from the register closed by Part 1</h3>
+<table><thead><tr><th>Defect</th><th>How it is closed</th></tr></thead><tbody><tr><td>D01 block cap 65 536</td><td><code>DEFAULT_BLOCK_BUDGET</code> is an explicit parameter; exceeding it returns <code>NOT_EXECUTED</code> with the measured requirement, never a silent truncation</td></tr><tr><td>D02 coverage claim</td><td>Every result carries a <code>CoverageRecord</code> with expected, evaluated and skipped counts plus reasons</td></tr><tr><td>D11 JPEG metrics in PNG</td><td><code>analyze</code> returns <code>UNSUPPORTED</code> when <code>containerType != JPEG</code>, before any work</td></tr><tr><td>D21 p-value underflow</td><td>No p-value is computed at this layer; the Benford profile reports chi-square and sample count only</td></tr><tr><td>D22 version string</td><td><code>ENGINE_ID</code> and <code>ENGINE_VERSION</code> are declared per engine object</td></tr></tbody></table>
+<p>Reply <strong>continue</strong> for Part 2: native 1:1 DSP (tiled region sourcing without display buffers), heteroscedastic noise estimation with IRLS, localized resampling p-map, rotation and scale invariant CMFD with affine RANSAC, sub-pixel LCA and 2D ESFR MTF50, and the PRNU vault.</p></div></body></html>

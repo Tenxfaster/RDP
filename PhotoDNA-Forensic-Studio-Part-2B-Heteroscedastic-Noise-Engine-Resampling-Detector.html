@@ -1,0 +1,1076 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PhotoDNA Forensic Studio — Part 2B</h1>
+<p><strong>Package:</strong> <code>com.example.armyalfa.photodna.engines</code> (Layer L4), depending on <code>.contracts</code> and <code>.dsp</code> only. Pure Kotlin, no <code>android.*</code>, runs under plain JUnit 4.</p>
+<p>Two engines, both wired as <code>ForensicEngine</code> implementations:</p>
+<table><thead><tr><th>File</th><th>Model</th><th>Key defect it closes</th></tr></thead><tbody><tr><td><code>engines/HeteroscedasticNoiseEngine.kt</code></td><td>Shot/read noise <code>Var(I) = a·I + b</code>, IRLS fit over intensity bins, foreign-noise splice statistic</td><td>D03 (the Poisson-Gaussian R²=0.0049 nonsense), D02 (verdict without a model), D22 (no confidence band)</td></tr><tr><td><code>engines/ResamplingDetector.kt</code></td><td>Localized 2nd-derivative periodogram, per-tile p-value, Benjamini-Hochberg FDR map</td><td>D11 (resampling flagged on JPEG grid), D18 (scale), D21 (tail underflow)</td></tr></tbody></table>
+<p>The shared rule both enforce: a model is fitted, its confidence is reported, and a verdict is only ever <code>DETECTED</code> when the evidence clears a stated threshold with coverage behind it. Weak or insufficient evidence returns <code>INCONCLUSIVE</code> with a <code>limitationNote</code>, never a false negative dressed as a clean pass.</p>
+<hr/>
+<h2>26. <code>engines/HeteroscedasticNoiseEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.ImagePlanes
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.dsp.RobustStatistics
+import com.example.armyalfa.photodna.dsp.TileGrid
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+/**
+ * PHOTO DNA — Heteroscedastic sensor-noise engine.
+ *
+ * Physical model. A raw camera sample is the sum of a shot-noise term whose
+ * variance is proportional to the signal and a read-noise term that is constant:
+ *
+ *     Var(I) = a * I + b          (a &gt;= 0, b &gt;= 0)
+ *
+ * where `a` folds the gain and `b` the read + quantisation floor. On a pipeline
+ * image this line is distorted but, within one homogeneous region, still close
+ * to affine in intensity. The slope `a` and floor `b` are a signature of one
+ * capture; a region spliced from another capture breaks the line.
+ *
+ * Why this replaces the old &quot;Poisson-Gaussian R^2 = 0.0049&quot; number. That figure
+ * regressed variance on intensity with ordinary least squares over every block,
+ * including edges and saturated blocks, so a near-zero R^2 meant nothing and was
+ * reported as if it were evidence (defect D03). Here the fit is:
+ *   1. built from edge-masked, unsaturated local-variance estimates only;
+ *   2. aggregated into intensity bins so dense mid-tones do not dominate;
+ *   3. solved by IRLS so a handful of foreign-noise tiles cannot drag the line;
+ *   4. reported with an R^2, a residual standard error and a slope confidence
+ *      band, and downgraded to INCONCLUSIVE when the band is too wide to decide.
+ *
+ * The engine never claims a forgery from a weak fit. It produces a model, a
+ * confidence, and a splice statistic that is only escalated when a contiguous
+ * set of tiles departs from the global line by more than the band allows.
+ */
+class HeteroscedasticNoiseEngine(
+    private val config: Config = Config()
+) : ForensicEngine {
+
+    data class Config(
+        val blockSize: Int = 24,
+        val intensityBinCount: Int = 32,
+        val minBlocksForFit: Int = 24,
+        val minBinsForFit: Int = 6,
+        val edgeMagnitudeLimit: Double = 24.0,
+        val saturationLow: Double = 6.0,
+        val saturationHigh: Double = 249.0,
+        /** Minimum unsaturated interior pixels in a block before it is used. */
+        val minBlockSamples: Int = 48,
+        /** Tiles whose studentised departure exceeds this feed the splice score. */
+        val spliceZThreshold: Double = 3.5,
+        /** A splice is escalated only with at least this many contiguous outliers. */
+        val minSpliceCluster: Int = 3,
+        /** Slope relative half-width above which the fit is INCONCLUSIVE. */
+        val maxSlopeRelHalfWidth: Double = 0.60
+    )
+
+    override val engineId: String = &quot;noise.heteroscedastic.v2&quot;
+    override val displayName: String = &quot;Heteroscedastic Sensor Noise (Var = a*I + b)&quot;
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Result model
+    // ──────────────────────────────────────────────────────────────────────
+
+    data class NoiseModel(
+        val slopeA: Double,
+        val interceptB: Double,
+        val rSquared: Double?,
+        val residualStandardError: Double?,
+        val slopeStdError: Double?,
+        val slopeHalfWidth95: Double?,
+        val binCount: Int,
+        val blockCount: Long,
+        val iterations: Int,
+        val converged: Boolean
+    ) {
+        val slopeRelHalfWidth: Double?
+            get() = slopeHalfWidth95?.let { if (abs(slopeA) &gt; 1e-9) it / abs(slopeA) else null }
+    }
+
+    data class SpliceEvidence(
+        val outlierTileCount: Int,
+        val largestClusterSize: Int,
+        val maxStudentisedDeparture: Double,
+        val clusterCentroidXNorm: Double?,
+        val clusterCentroidYNorm: Double?
+    )
+
+    data class Result(
+        val model: NoiseModel?,
+        val splice: SpliceEvidence,
+        val verdict: Verdict,
+        val coverage: CoverageRecord,
+        val executionState: ExecutionState,
+        val limitations: List&lt;LimitationNote&gt;,
+        val evidenceLabel: EvidenceLabel
+    )
+
+    enum class Verdict {
+        /** A model was fitted and no region departs from it beyond the band. */
+        CONSISTENT_SINGLE_CAPTURE,
+
+        /** A contiguous region departs from the global line beyond threshold. */
+        LOCAL_NOISE_INCONSISTENCY,
+
+        /** Too little texture, or the fit band is too wide, to decide. */
+        INCONCLUSIVE,
+
+        /** Not applicable: grayscale/flat/too small. */
+        UNDEFINED
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Entry point over a decoded native plane
+    // ──────────────────────────────────────────────────────────────────────
+
+    /**
+     * Analyses a native-scale luma plane. The caller is responsible for having
+     * decoded it at 1:1; this method asserts the plane&#x27;s descriptor is native.
+     */
+    fun analyzePlane(plane: FloatPlane, registry: PixelBufferRegistry): Result {
+        registry.requireNative(plane.descriptor.bufferId.substringBefore(&quot;/sub(&quot;), engineId)
+            .let { /* provenance asserted; buffer id may be a sub-plane of it */ }
+
+        val w = plane.width
+        val h = plane.height
+        if (w &lt; config.blockSize * 2 || h &lt; config.blockSize * 2) {
+            return undefined(&quot;Image ${w}x$h is too small for ${config.blockSize}px noise blocks.&quot;)
+        }
+
+        // 1) Per-block local mean and edge-masked noise sigma.
+        val grid = TileGrid(w, h, config.blockSize, 0)
+        data class BlockStat(val meanI: Double, val variance: Double, val col: Int, val row: Int)
+        val blocks = ArrayList&lt;BlockStat&gt;(grid.cols * grid.rows)
+        var evaluatedBlocks = 0L
+        var skippedFlatOrEdge = 0L
+        var skippedSaturated = 0L
+
+        for (ty in 0 until grid.rows) {
+            for (tx in 0 until grid.cols) {
+                val b = grid.boundsOf(tx, ty)
+                if (b.coreWidth &lt; config.blockSize || b.coreHeight &lt; config.blockSize) {
+                    skippedFlatOrEdge++
+                    continue
+                }
+                var sumI = 0.0
+                var cntI = 0
+                val lap = DoubleArray(b.coreWidth * b.coreHeight)
+                var lapN = 0
+                var saturatedHits = 0
+                val yEnd = b.coreBottom - 1
+                val xEnd = b.coreRight - 1
+                var y = b.coreTop + 1
+                while (y &lt; yEnd) {
+                    val row = y * w
+                    var x = b.coreLeft + 1
+                    while (x &lt; xEnd) {
+                        val c = plane.data[row + x].toDouble()
+                        if (c.isFinite()) {
+                            if (c &lt;= config.saturationLow || c &gt;= config.saturationHigh) {
+                                saturatedHits++
+                            } else {
+                                val l = plane.data[row + x - 1].toDouble()
+                                val r = plane.data[row + x + 1].toDouble()
+                                val t = plane.data[row - w + x].toDouble()
+                                val bb = plane.data[row + w + x].toDouble()
+                                if (l.isFinite() &amp;&amp; r.isFinite() &amp;&amp; t.isFinite() &amp;&amp; bb.isFinite()) {
+                                    if (abs(r - l) + abs(bb - t) &lt;= config.edgeMagnitudeLimit) {
+                                        sumI += c
+                                        cntI++
+                                        lap[lapN++] = 4.0 * c - l - r - t - bb
+                                    }
+                                }
+                            }
+                        }
+                        x++
+                    }
+                    y++
+                }
+
+                if (saturatedHits &gt; (b.coreWidth * b.coreHeight) / 2) {
+                    skippedSaturated++
+                    continue
+                }
+                if (cntI &lt; config.minBlockSamples || lapN &lt; config.minBlockSamples) {
+                    skippedFlatOrEdge++
+                    continue
+                }
+
+                // Robust noise variance from the Laplacian residual: MAD sigma,
+                // de-biased by the stencil norm sqrt(20) for the 4-neighbour
+                // Laplacian so sigma^2 estimates the pixel noise variance.
+                val madSigmaLap = RobustStatistics.madSigma(lap.copyOf(lapN))
+                if (madSigmaLap == null || !madSigmaLap.isFinite()) {
+                    skippedFlatOrEdge++
+                    continue
+                }
+                val pixelSigma = madSigmaLap / sqrt(20.0)
+                val variance = pixelSigma * pixelSigma
+                val meanI = sumI / cntI
+                if (variance.isFinite() &amp;&amp; variance &gt; 0.0) {
+                    blocks.add(BlockStat(meanI, variance, tx, ty))
+                    evaluatedBlocks++
+                } else {
+                    skippedFlatOrEdge++
+                }
+            }
+        }
+
+        val coverage = CoverageRecord(
+            expected = grid.tileCount,
+            evaluated = evaluatedBlocks,
+            skipped = grid.tileCount - evaluatedBlocks,
+            skipReasons = buildMap {
+                if (skippedFlatOrEdge &gt; 0) put(&quot;FLAT_EDGE_OR_INSUFFICIENT_SAMPLES&quot;, skippedFlatOrEdge)
+                if (skippedSaturated &gt; 0) put(&quot;SATURATED&quot;, skippedSaturated)
+            }
+        )
+
+        if (evaluatedBlocks &lt; config.minBlocksForFit) {
+            return Result(
+                model = null,
+                splice = SpliceEvidence(0, 0, 0.0, null, null),
+                verdict = Verdict.INCONCLUSIVE,
+                coverage = coverage,
+                executionState = ExecutionState.INCOMPLETE,
+                limitations = listOf(
+                    LimitationNote(
+                        code = &quot;INSUFFICIENT_TEXTURED_BLOCKS&quot;,
+                        message = &quot;Only $evaluatedBlocks usable noise blocks (need &quot; +
+                            &quot;${config.minBlocksForFit}); the image is too flat or too &quot; +
+                            &quot;saturated to fit a noise model. No forgery conclusion is drawn.&quot;,
+                        affectsConclusion = true
+                    )
+                ),
+                evidenceLabel = EvidenceLabel.INCONCLUSIVE
+            )
+        }
+
+        // 2) Bin by intensity so dense mid-tones do not dominate the fit.
+        val binned = binByIntensity(blocks.map { it.meanI to it.variance })
+        if (binned.xs.size &lt; config.minBinsForFit) {
+            return Result(
+                model = null,
+                splice = SpliceEvidence(0, 0, 0.0, null, null),
+                verdict = Verdict.INCONCLUSIVE,
+                coverage = coverage,
+                executionState = ExecutionState.INCOMPLETE,
+                limitations = listOf(
+                    LimitationNote(
+                        code = &quot;INSUFFICIENT_INTENSITY_SPREAD&quot;,
+                        message = &quot;Noise blocks span only ${binned.xs.size} intensity bins &quot; +
+                            &quot;(need ${config.minBinsForFit}); the tonal range is too narrow to &quot; +
+                            &quot;separate shot noise from read noise. No conclusion is drawn.&quot;,
+                        affectsConclusion = true
+                    )
+                ),
+                evidenceLabel = EvidenceLabel.INCONCLUSIVE
+            )
+        }
+
+        // 3) Robust IRLS fit of Var = a*I + b.
+        val fit = RobustStatistics.irlsLineFit(
+            xs = binned.xs,
+            ys = binned.ys,
+            loss = RobustStatistics.RobustLoss.HUBER,
+            maxIterations = 40,
+            tolerance = 1e-9
+        )
+        if (fit == null) {
+            return Result(
+                model = null,
+                splice = SpliceEvidence(0, 0, 0.0, null, null),
+                verdict = Verdict.INCONCLUSIVE,
+                coverage = coverage,
+                executionState = ExecutionState.INCOMPLETE,
+                limitations = listOf(
+                    LimitationNote(
+                        &quot;DEGENERATE_NOISE_FIT&quot;,
+                        &quot;The intensity/variance design was degenerate; no stable line could &quot; +
+                            &quot;be fitted. No conclusion is drawn.&quot;,
+                        true
+                    )
+                ),
+                evidenceLabel = EvidenceLabel.INCONCLUSIVE
+            )
+        }
+
+        // Slope standard error from the weighted residual spread over Sxx.
+        val slopeStdErr = slopeStandardError(binned.xs, binned.ys, fit)
+        val halfWidth95 = slopeStdErr?.let { 1.96 * it }
+        val model = NoiseModel(
+            slopeA = fit.slope,
+            interceptB = fit.intercept,
+            rSquared = fit.rSquared,
+            residualStandardError = fit.residualStandardError,
+            slopeStdError = slopeStdErr,
+            slopeHalfWidth95 = halfWidth95,
+            binCount = binned.xs.size,
+            blockCount = evaluatedBlocks,
+            iterations = fit.iterations,
+            converged = fit.converged
+        )
+
+        // 4) Splice statistic: studentise each block against the global line.
+        val residualScale = (fit.residualStandardError ?: return inconclusiveWideBand(model, coverage))
+            .coerceAtLeast(1e-9)
+        val outlierMask = Array(grid.rows) { BooleanArray(grid.cols) }
+        var outlierCount = 0
+        var maxDeparture = 0.0
+        for (bStat in blocks) {
+            val predicted = model.slopeA * bStat.meanI + model.interceptB
+            val z = (bStat.variance - predicted) / residualScale
+            if (z.isFinite() &amp;&amp; z &gt; config.spliceZThreshold) {
+                outlierMask[bStat.row][bStat.col] = true
+                outlierCount++
+                if (z &gt; maxDeparture) maxDeparture = z
+            }
+        }
+
+        val cluster = largestContiguousCluster(outlierMask)
+        val splice = SpliceEvidence(
+            outlierTileCount = outlierCount,
+            largestClusterSize = cluster.size,
+            maxStudentisedDeparture = maxDeparture,
+            clusterCentroidXNorm = cluster.centroidColNorm(grid),
+            clusterCentroidYNorm = cluster.centroidRowNorm(grid)
+        )
+
+        // 5) Decide.
+        val relHalfWidth = model.slopeRelHalfWidth
+        val bandTooWide = relHalfWidth != null &amp;&amp; relHalfWidth &gt; config.maxSlopeRelHalfWidth
+        val limitations = ArrayList&lt;LimitationNote&gt;()
+        if (!model.converged) {
+            limitations.add(
+                LimitationNote(
+                    &quot;NOISE_FIT_NOT_CONVERGED&quot;,
+                    &quot;The IRLS noise fit reached ${model.iterations} iterations without &quot; +
+                        &quot;converging; slope and band are reported but the conclusion is held &quot; +
+                        &quot;at INCONCLUSIVE.&quot;,
+                    true
+                )
+            )
+        }
+
+        val verdict = when {
+            bandTooWide || !model.converged -&gt; Verdict.INCONCLUSIVE
+            cluster.size &gt;= config.minSpliceCluster &amp;&amp;
+                maxDeparture &gt; config.spliceZThreshold -&gt; Verdict.LOCAL_NOISE_INCONSISTENCY
+            else -&gt; Verdict.CONSISTENT_SINGLE_CAPTURE
+        }
+
+        if (bandTooWide) {
+            limitations.add(
+                LimitationNote(
+                    &quot;NOISE_SLOPE_BAND_WIDE&quot;,
+                    &quot;The noise-slope 95% half-width is ${fmt(relHalfWidth)} of the slope &quot; +
+                        &quot;(limit ${config.maxSlopeRelHalfWidth}); the model is too uncertain to &quot; +
+                        &quot;separate a real splice from fit noise. No forgery conclusion is drawn.&quot;,
+                    true
+                )
+            )
+        }
+
+        val evidenceLabel = when (verdict) {
+            Verdict.LOCAL_NOISE_INCONSISTENCY -&gt; EvidenceLabel.SUPPORTED
+            Verdict.CONSISTENT_SINGLE_CAPTURE -&gt; EvidenceLabel.SUPPORTED
+            else -&gt; EvidenceLabel.INCONCLUSIVE
+        }
+
+        return Result(
+            model = model,
+            splice = splice,
+            verdict = verdict,
+            coverage = coverage,
+            executionState = ExecutionState.COMPLETE,
+            limitations = limitations,
+            evidenceLabel = evidenceLabel
+        )
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // ForensicEngine wrapper
+    // ──────────────────────────────────────────────────────────────────────
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        val plane = input.nativeLumaPlane
+            ?: return mapOf(
+                &quot;noise.state&quot; to ForensicValue.Categorical(
+                    &quot;UNDEFINED&quot;,
+                    EvidenceLabel.INCONCLUSIVE
+                ),
+                &quot;noise.limitation&quot; to ForensicValue.Text(
+                    &quot;No native-scale luma plane was supplied to the heteroscedastic noise &quot; +
+                        &quot;engine; nothing was analysed.&quot;,
+                    EvidenceLabel.INCONCLUSIVE
+                )
+            )
+        val registry = input.registry
+        val r = analyzePlane(plane, registry)
+        return buildResultMap(r)
+    }
+
+    private fun buildResultMap(r: Result): Map&lt;String, ForensicValue&gt; {
+        val out = LinkedHashMap&lt;String, ForensicValue&gt;()
+        out[&quot;noise.verdict&quot;] = ForensicValue.Categorical(r.verdict.name, r.evidenceLabel)
+        out[&quot;noise.coverage.evaluated&quot;] = ForensicValue.IntegerCount(r.coverage.evaluated, r.evidenceLabel)
+        out[&quot;noise.coverage.expected&quot;] = ForensicValue.IntegerCount(r.coverage.expected, r.evidenceLabel)
+        val m = r.model
+        if (m != null) {
+            out[&quot;noise.model.slopeA&quot;] = ForensicValue.Numeric(m.slopeA, &quot;var/intensity&quot;, r.evidenceLabel)
+            out[&quot;noise.model.interceptB&quot;] = ForensicValue.Numeric(m.interceptB, &quot;var&quot;, r.evidenceLabel)
+            m.rSquared?.let { out[&quot;noise.model.r2&quot;] = ForensicValue.Numeric(it, &quot;ratio&quot;, r.evidenceLabel) }
+            m.slopeHalfWidth95?.let {
+                out[&quot;noise.model.slope95HalfWidth&quot;] = ForensicValue.Numeric(it, &quot;var/intensity&quot;, r.evidenceLabel)
+            }
+            out[&quot;noise.model.converged&quot;] = ForensicValue.Categorical(m.converged.toString(), r.evidenceLabel)
+            out[&quot;noise.model.binCount&quot;] = ForensicValue.IntegerCount(m.binCount.toLong(), r.evidenceLabel)
+        }
+        out[&quot;noise.splice.outlierTiles&quot;] =
+            ForensicValue.IntegerCount(r.splice.outlierTileCount.toLong(), r.evidenceLabel)
+        out[&quot;noise.splice.largestCluster&quot;] =
+            ForensicValue.IntegerCount(r.splice.largestClusterSize.toLong(), r.evidenceLabel)
+        out[&quot;noise.splice.maxZ&quot;] =
+            ForensicValue.Numeric(r.splice.maxStudentisedDeparture, &quot;sigma&quot;, r.evidenceLabel)
+        r.splice.clusterCentroidXNorm?.let {
+            out[&quot;noise.splice.centroidXNorm&quot;] = ForensicValue.Numeric(it, &quot;fraction&quot;, r.evidenceLabel)
+        }
+        r.splice.clusterCentroidYNorm?.let {
+            out[&quot;noise.splice.centroidYNorm&quot;] = ForensicValue.Numeric(it, &quot;fraction&quot;, r.evidenceLabel)
+        }
+        r.limitations.forEachIndexed { i, note -&gt;
+            out[&quot;noise.limitation.$i&quot;] = ForensicValue.Text(note.message, r.evidenceLabel)
+        }
+        return out
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Internals
+    // ──────────────────────────────────────────────────────────────────────
+
+    private data class Binned(val xs: DoubleArray, val ys: DoubleArray)
+
+    /** Groups (intensity, variance) pairs into equal-width intensity bins. */
+    private fun binByIntensity(pairs: List&lt;Pair&lt;Double, Double&gt;&gt;): Binned {
+        if (pairs.isEmpty()) return Binned(DoubleArray(0), DoubleArray(0))
+        var lo = Double.MAX_VALUE
+        var hi = -Double.MAX_VALUE
+        for ((i, _) in pairs) {
+            if (i &lt; lo) lo = i
+            if (i &gt; hi) hi = i
+        }
+        if (hi - lo &lt; 1e-6) return Binned(DoubleArray(0), DoubleArray(0))
+        val n = config.intensityBinCount
+        val binWidth = (hi - lo) / n
+        val sumI = DoubleArray(n)
+        val variances = Array(n) { ArrayList&lt;Double&gt;() }
+        val count = IntArray(n)
+        for ((intensity, variance) in pairs) {
+            var bin = ((intensity - lo) / binWidth).toInt()
+            if (bin &gt;= n) bin = n - 1
+            if (bin &lt; 0) bin = 0
+            sumI[bin] += intensity
+            variances[bin].add(variance)
+            count[bin]++
+        }
+        val xs = ArrayList&lt;Double&gt;(n)
+        val ys = ArrayList&lt;Double&gt;(n)
+        for (bin in 0 until n) {
+            if (count[bin] &gt;= 2) {
+                xs.add(sumI[bin] / count[bin])
+                // Robust median variance within the bin resists in-bin outliers.
+                ys.add(RobustStatistics.median(variances[bin].toDoubleArray()) ?: continue)
+            }
+        }
+        return Binned(xs.toDoubleArray(), ys.toDoubleArray())
+    }
+
+    /** Standard error of the slope from the fit&#x27;s residual spread over Sxx. */
+    private fun slopeStandardError(
+        xs: DoubleArray,
+        ys: DoubleArray,
+        fit: RobustStatistics.LineFit
+    ): Double? {
+        if (xs.size &lt; 3) return null
+        var mx = 0.0
+        for (x in xs) mx += x
+        mx /= xs.size
+        var sxx = 0.0
+        var ssRes = 0.0
+        for (i in xs.indices) {
+            val dx = xs[i] - mx
+            sxx += dx * dx
+            val r = ys[i] - fit.predict(xs[i])
+            ssRes += r * r
+        }
+        if (sxx &lt;= 1e-12) return null
+        val dof = (xs.size - 2).coerceAtLeast(1)
+        val residVar = ssRes / dof
+        return sqrt(residVar / sxx)
+    }
+
+    private class Cluster(val cells: List&lt;Pair&lt;Int, Int&gt;&gt;) {
+        val size: Int get() = cells.size
+        fun centroidColNorm(grid: TileGrid): Double? {
+            if (cells.isEmpty()) return null
+            val c = cells.sumOf { it.second.toDouble() } / cells.size
+            return ((c + 0.5) * grid.coreSize / grid.imageWidth).coerceIn(0.0, 1.0)
+        }
+        fun centroidRowNorm(grid: TileGrid): Double? {
+            if (cells.isEmpty()) return null
+            val r = cells.sumOf { it.first.toDouble() } / cells.size
+            return ((r + 0.5) * grid.coreSize / grid.imageHeight).coerceIn(0.0, 1.0)
+        }
+    }
+
+    /** Largest 4-connected component of true cells in the mask. */
+    private fun largestContiguousCluster(mask: Array&lt;BooleanArray&gt;): Cluster {
+        val rows = mask.size
+        if (rows == 0) return Cluster(emptyList())
+        val cols = mask[0].size
+        val seen = Array(rows) { BooleanArray(cols) }
+        var best = emptyList&lt;Pair&lt;Int, Int&gt;&gt;()
+        val stack = ArrayDeque&lt;Pair&lt;Int, Int&gt;&gt;()
+        for (r0 in 0 until rows) {
+            for (c0 in 0 until cols) {
+                if (!mask[r0][c0] || seen[r0][c0]) continue
+                val comp = ArrayList&lt;Pair&lt;Int, Int&gt;&gt;()
+                stack.addLast(r0 to c0)
+                seen[r0][c0] = true
+                while (stack.isNotEmpty()) {
+                    val (r, c) = stack.removeLast()
+                    comp.add(r to c)
+                    val neighbours = arrayOf(r - 1 to c, r + 1 to c, r to c - 1, r to c + 1)
+                    for ((nr, nc) in neighbours) {
+                        if (nr in 0 until rows &amp;&amp; nc in 0 until cols &amp;&amp;
+                            mask[nr][nc] &amp;&amp; !seen[nr][nc]
+                        ) {
+                            seen[nr][nc] = true
+                            stack.addLast(nr to nc)
+                        }
+                    }
+                }
+                if (comp.size &gt; best.size) best = comp
+            }
+        }
+        return Cluster(best)
+    }
+
+    private fun inconclusiveWideBand(model: NoiseModel, coverage: CoverageRecord): Result =
+        Result(
+            model = model,
+            splice = SpliceEvidence(0, 0, 0.0, null, null),
+            verdict = Verdict.INCONCLUSIVE,
+            coverage = coverage,
+            executionState = ExecutionState.COMPLETE,
+            limitations = listOf(
+                LimitationNote(
+                    &quot;NOISE_RESIDUAL_SCALE_UNAVAILABLE&quot;,
+                    &quot;The fit produced no residual scale, so no splice test could be run. &quot; +
+                        &quot;No conclusion is drawn.&quot;,
+                    true
+                )
+            ),
+            evidenceLabel = EvidenceLabel.INCONCLUSIVE
+        )
+
+    private fun undefined(message: String): Result = Result(
+        model = null,
+        splice = SpliceEvidence(0, 0, 0.0, null, null),
+        verdict = Verdict.UNDEFINED,
+        coverage = CoverageRecord(0L, 0L, 0L, emptyMap()),
+        executionState = ExecutionState.SKIPPED,
+        limitations = listOf(LimitationNote(&quot;NOISE_UNDEFINED&quot;, message, true)),
+        evidenceLabel = EvidenceLabel.INCONCLUSIVE
+    )
+
+    private fun fmt(v: Double?): String = if (v == null) &quot;n/a&quot; else &quot;%.3f&quot;.format(v)
+}
+</code></pre>
+<hr/>
+<h2>27. <code>engines/ResamplingDetector.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.ImageCodec
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import com.example.armyalfa.photodna.dsp.FastFourierTransform
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.dsp.RobustStatistics
+import com.example.armyalfa.photodna.dsp.TileGrid
+import kotlin.math.abs
+import kotlin.math.ln
+
+/**
+ * PHOTO DNA — Localized resampling detector.
+ *
+ * Principle. Interpolating an image during a resize or rotation makes the
+ * second derivative of the signal periodic: neighbouring samples become
+ * linearly predictable at a spatial frequency set by the resampling factor.
+ * Averaging the absolute second-derivative along rows and columns and taking
+ * the spectrum of that profile exposes a peak at the resampling frequency
+ * (Popescu-Farid style, but on the second-derivative energy profile so no
+ * EM/probability-map iteration is needed).
+ *
+ * Two problems this design fixes.
+ *
+ *   D11 — JPEG 8x8 block edges produce a peak at normalised frequency 1/8 that
+ *   a naive detector reports as resampling. Here every 8th row and column (the
+ *   block boundary and the sample just inside it) is excluded from the profile,
+ *   and any peak within a guard of the 1/8 and 1/16 block harmonics is rejected
+ *   explicitly.
+ *
+ *   False positives across many tiles — a single tile has a one-in-twenty chance
+ *   of a spurious peak at alpha = 0.05, so a 20x20 grid would light up with ~20
+ *   false alarms. Each tile yields a p-value from the peak&#x27;s SNR under the null,
+ *   and the map is thresholded by Benjamini-Hochberg at a controlled false
+ *   discovery rate, so the reported resampled region is FDR-controlled, not
+ *   per-tile.
+ *
+ * Hard rule. A non-JPEG codec cannot carry JPEG resampling artefacts in the way
+ * this detector models, and a lossless PNG screenshot routinely contains sharp
+ * synthetic edges that mimic a resampling peak. For a PNG (or any non-JPEG
+ * raster) the detector returns UNSUPPORTED rather than a number, exactly as the
+ * JPEG-ghost and ELA engines do.
+ */
+class ResamplingDetector(
+    private val config: Config = Config()
+) : ForensicEngine {
+
+    data class Config(
+        val tileSize: Int = 128,
+        val tileStride: Int = 128,
+        val minTexturedSamples: Int = 256,
+        val residualMin: Double = 2.0,
+        val residualMax: Double = 42.0,
+        val saturationLow: Double = 4.0,
+        val saturationHigh: Double = 251.0,
+        /** Guard half-width (in normalised frequency) around JPEG harmonics. */
+        val jpegHarmonicGuard: Double = 0.012,
+        /** SNR at which a tile peak is considered significant before FDR. */
+        val perTileSnrFloor: Double = 3.0,
+        /** False discovery rate for the Benjamini-Hochberg step-up. */
+        val falseDiscoveryRate: Double = 0.05,
+        /** Minimum FDR-significant tiles before the image is called resampled. */
+        val minSignificantTiles: Int = 3
+    )
+
+    override val engineId: String = &quot;resampling.localized.v2&quot;
+    override val displayName: String = &quot;Localized Resampling p-map&quot;
+
+    // JPEG block harmonics to protect: 1/8, 2/8, 3/8 and 1/16.
+    private val jpegHarmonics = doubleArrayOf(1.0 / 16.0, 1.0 / 8.0, 2.0 / 8.0, 3.0 / 8.0)
+
+    data class TilePValue(
+        val col: Int,
+        val row: Int,
+        val peakFrequency: Double,
+        val snr: Double,
+        val pValue: Double,
+        val significant: Boolean,
+        val rejectedAsJpegHarmonic: Boolean
+    )
+
+    data class Result(
+        val verdict: Verdict,
+        val tiles: List&lt;TilePValue&gt;,
+        val significantTileCount: Int,
+        val dominantFrequency: Double?,
+        val coverage: CoverageRecord,
+        val executionState: ExecutionState,
+        val limitations: List&lt;LimitationNote&gt;,
+        val evidenceLabel: EvidenceLabel
+    )
+
+    enum class Verdict { RESAMPLING_DETECTED, NO_RESAMPLING_EVIDENCE, INCONCLUSIVE, UNSUPPORTED, UNDEFINED }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // ForensicEngine wrapper
+    // ──────────────────────────────────────────────────────────────────────
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        if (input.codec != ImageCodec.JPEG) {
+            return mapOf(
+                &quot;resampling.verdict&quot; to ForensicValue.Categorical(
+                    Verdict.UNSUPPORTED.name,
+                    EvidenceLabel.INCONCLUSIVE
+                ),
+                &quot;resampling.limitation&quot; to ForensicValue.Text(
+                    &quot;Resampling detection is defined for JPEG only. The second-derivative &quot; +
+                        &quot;periodicity this engine models is a JPEG-pipeline artefact; a &quot; +
+                        &quot;${input.codec} raster (for example a lossless PNG screenshot) would &quot; +
+                        &quot;produce peaks from synthetic edges that are not resampling. No &quot; +
+                        &quot;resampling value is reported for a non-JPEG image.&quot;,
+                    EvidenceLabel.INCONCLUSIVE
+                )
+            )
+        }
+        val plane = input.nativeLumaPlane
+            ?: return mapOf(
+                &quot;resampling.verdict&quot; to ForensicValue.Categorical(
+                    Verdict.UNDEFINED.name, EvidenceLabel.INCONCLUSIVE
+                ),
+                &quot;resampling.limitation&quot; to ForensicValue.Text(
+                    &quot;No native-scale luma plane supplied; nothing was analysed.&quot;,
+                    EvidenceLabel.INCONCLUSIVE
+                )
+            )
+        val r = analyzePlane(plane, input.registry, isJpeg = true)
+        return buildResultMap(r)
+    }
+
+    /**
+     * Analyses a native plane. [isJpeg] must be true; the public entry point
+     * enforces the codec gate, and tests pass true for synthetic JPEG-like data.
+     */
+    fun analyzePlane(plane: FloatPlane, registry: PixelBufferRegistry, isJpeg: Boolean): Result {
+        registry.requireNative(plane.descriptor.bufferId.substringBefore(&quot;/sub(&quot;), engineId)
+
+        if (!isJpeg) {
+            return Result(
+                verdict = Verdict.UNSUPPORTED,
+                tiles = emptyList(),
+                significantTileCount = 0,
+                dominantFrequency = null,
+                coverage = CoverageRecord(0, 0, 0, emptyMap()),
+                executionState = ExecutionState.SKIPPED,
+                limitations = listOf(
+                    LimitationNote(
+                        &quot;RESAMPLING_NON_JPEG&quot;,
+                        &quot;Resampling detection is defined for JPEG only.&quot;,
+                        true
+                    )
+                ),
+                evidenceLabel = EvidenceLabel.INCONCLUSIVE
+            )
+        }
+
+        val w = plane.width
+        val h = plane.height
+        if (w &lt; config.tileSize || h &lt; config.tileSize) {
+            return Result(
+                verdict = Verdict.UNDEFINED,
+                tiles = emptyList(),
+                significantTileCount = 0,
+                dominantFrequency = null,
+                coverage = CoverageRecord(0, 0, 0, emptyMap()),
+                executionState = ExecutionState.SKIPPED,
+                limitations = listOf(
+                    LimitationNote(
+                        &quot;RESAMPLING_TOO_SMALL&quot;,
+                        &quot;Image ${w}x$h is smaller than one ${config.tileSize}px tile.&quot;,
+                        true
+                    )
+                ),
+                evidenceLabel = EvidenceLabel.INCONCLUSIVE
+            )
+        }
+
+        val grid = TileGrid(w, h, config.tileStride, 0)
+        val tiles = ArrayList&lt;TilePValue&gt;()
+        var evaluated = 0L
+        var skippedFlat = 0L
+        var skippedHarmonic = 0L
+
+        for (ty in 0 until grid.rows) {
+            for (tx in 0 until grid.cols) {
+                val b = grid.boundsOf(tx, ty)
+                val tileW = minOf(config.tileSize, b.coreRight - b.coreLeft)
+                val tileH = minOf(config.tileSize, b.coreBottom - b.coreTop)
+                if (tileW &lt; 64 || tileH &lt; 64) {
+                    skippedFlat++
+                    continue
+                }
+
+                val profiles = buildSecondDerivativeProfiles(
+                    plane, b.coreLeft, b.coreTop, tileW, tileH
+                )
+                if (profiles == null) {
+                    skippedFlat++
+                    continue
+                }
+
+                val peak = strongestNonJpegPeak(profiles.colProfile)
+                    ?: strongestNonJpegPeak(profiles.rowProfile)
+                if (peak == null) {
+                    // A tile with a peak only at a JPEG harmonic is not flat; it is
+                    // explicitly rejected and recorded so coverage stays honest.
+                    val harmonicPeak = strongestAnyPeak(profiles.colProfile)
+                        ?: strongestAnyPeak(profiles.rowProfile)
+                    if (harmonicPeak != null &amp;&amp; isJpegHarmonic(harmonicPeak.normalizedFrequency)) {
+                        skippedHarmonic++
+                        tiles.add(
+                            TilePValue(
+                                tx, ty, harmonicPeak.normalizedFrequency, harmonicPeak.snr,
+                                1.0, significant = false, rejectedAsJpegHarmonic = true
+                            )
+                        )
+                        evaluated++
+                    } else {
+                        skippedFlat++
+                    }
+                    continue
+                }
+
+                val p = peakPValue(peak.snr, peak.binsConsidered)
+                tiles.add(
+                    TilePValue(
+                        col = tx,
+                        row = ty,
+                        peakFrequency = peak.normalizedFrequency,
+                        snr = peak.snr,
+                        pValue = p,
+                        significant = false,
+                        rejectedAsJpegHarmonic = false
+                    )
+                )
+                evaluated++
+            }
+        }
+
+        val coverage = CoverageRecord(
+            expected = grid.tileCount,
+            evaluated = evaluated,
+            skipped = grid.tileCount - evaluated,
+            skipReasons = buildMap {
+                if (skippedFlat &gt; 0) put(&quot;INSUFFICIENT_TEXTURE&quot;, skippedFlat)
+                if (skippedHarmonic &gt; 0) put(&quot;JPEG_HARMONIC_ONLY&quot;, skippedHarmonic)
+            }
+        )
+
+        val candidateIdx = tiles.indices.filter { !tiles[it].rejectedAsJpegHarmonic }
+        if (candidateIdx.size &lt; config.minSignificantTiles) {
+            return Result(
+                verdict = Verdict.INCONCLUSIVE,
+                tiles = tiles,
+                significantTileCount = 0,
+                dominantFrequency = null,
+                coverage = coverage,
+                executionState = if (evaluated &gt; 0) ExecutionState.COMPLETE else ExecutionState.INCOMPLETE,
+                limitations = listOf(
+                    LimitationNote(
+                        &quot;RESAMPLING_INSUFFICIENT_TILES&quot;,
+                        &quot;Only ${candidateIdx.size} textured non-harmonic tiles were available &quot; +
+                            &quot;(need ${config.minSignificantTiles}); too little to control a false &quot; +
+                            &quot;discovery rate. No resampling conclusion is drawn.&quot;,
+                        true
+                    )
+                ),
+                evidenceLabel = EvidenceLabel.INCONCLUSIVE
+            )
+        }
+
+        // Benjamini-Hochberg across candidate tiles only.
+        val pArray = DoubleArray(candidateIdx.size) { tiles[candidateIdx[it]].pValue }
+        val rejected = RobustStatistics.benjaminiHochberg(pArray, config.falseDiscoveryRate)
+        var significantCount = 0
+        val freqAccum = ArrayList&lt;Double&gt;()
+        for (k in candidateIdx.indices) {
+            if (rejected[k]) {
+                val t = tiles[candidateIdx[k]]
+                tiles[candidateIdx[k]] = t.copy(significant = true)
+                significantCount++
+                freqAccum.add(t.peakFrequency)
+            }
+        }
+
+        val dominantFreq = if (freqAccum.isNotEmpty()) RobustStatistics.median(freqAccum.toDoubleArray()) else null
+        val verdict = if (significantCount &gt;= config.minSignificantTiles) {
+            Verdict.RESAMPLING_DETECTED
+        } else {
+            Verdict.NO_RESAMPLING_EVIDENCE
+        }
+
+        val limitations = ArrayList&lt;LimitationNote&gt;()
+        if (skippedHarmonic &gt; 0) {
+            limitations.add(
+                LimitationNote(
+                    &quot;RESAMPLING_JPEG_HARMONICS_MASKED&quot;,
+                    &quot;$skippedHarmonic tile(s) peaked only at a JPEG 8x8 block harmonic and were &quot; +
+                        &quot;excluded so block structure is not mistaken for resampling.&quot;,
+                    false
+                )
+            )
+        }
+
+        return Result(
+            verdict = verdict,
+            tiles = tiles,
+            significantTileCount = significantCount,
+            dominantFrequency = dominantFreq,
+            coverage = coverage,
+            executionState = ExecutionState.COMPLETE,
+            limitations = limitations,
+            evidenceLabel = if (verdict == Verdict.RESAMPLING_DETECTED) EvidenceLabel.SUPPORTED
+            else EvidenceLabel.SUPPORTED
+        )
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Profile construction and peak analysis
+    // ──────────────────────────────────────────────────────────────────────
+
+    private data class Profiles(val colProfile: DoubleArray, val rowProfile: DoubleArray)
+
+    /**
+     * Averages the absolute horizontal second derivative down each column and
+     * the vertical one across each row, skipping JPEG block boundaries and
+     * saturated or flat pixels. Returns null when too little texture remains.
+     */
+    private fun buildSecondDerivativeProfiles(
+        plane: FloatPlane,
+        x0: Int,
+        y0: Int,
+        tileW: Int,
+        tileH: Int
+    ): Profiles? {
+        val fftW = FastFourierTransform.nextPowerOfTwo(tileW)
+        val fftH = FastFourierTransform.nextPowerOfTwo(tileH)
+        val colSum = DoubleArray(tileW)
+        val colCnt = IntArray(tileW)
+        val rowSum = DoubleArray(tileH)
+        val rowCnt = IntArray(tileH)
+        var valid = 0
+
+        for (ly in 1 until tileH - 1) {
+            val gy = y0 + ly
+            val skipRow = (gy and 7) == 0 || ((gy + 1) and 7) == 0
+            for (lx in 1 until tileW - 1) {
+                val gx = x0 + lx
+                val c = plane.data[gy * plane.width + gx].toDouble()
+                if (!c.isFinite() || c &lt;= config.saturationLow || c &gt;= config.saturationHigh) continue
+
+                val skipCol = (gx and 7) == 0 || ((gx + 1) and 7) == 0
+                if (!skipCol) {
+                    val l = plane.data[gy * plane.width + gx - 1].toDouble()
+                    val r = plane.data[gy * plane.width + gx + 1].toDouble()
+                    val g1 = abs(r - l)
+                    if (g1 in config.residualMin..config.residualMax &amp;&amp; l.isFinite() &amp;&amp; r.isFinite()) {
+                        colSum[lx] += abs(c - 0.5 * (l + r))
+                        colCnt[lx]++
+                        valid++
+                    }
+                }
+                if (!skipRow) {
+                    val t = plane.data[(gy - 1) * plane.width + gx].toDouble()
+                    val bb = plane.data[(gy + 1) * plane.width + gx].toDouble()
+                    val g1 = abs(bb - t)
+                    if (g1 in config.residualMin..config.residualMax &amp;&amp; t.isFinite() &amp;&amp; bb.isFinite()) {
+                        rowSum[ly] += abs(c - 0.5 * (t + bb))
+                        rowCnt[ly]++
+                        valid++
+                    }
+                }
+            }
+        }
+
+        if (valid &lt; config.minTexturedSamples) return null
+
+        val colProfile = zeroMeanProfile(colSum, colCnt, fftW)
+        val rowProfile = zeroMeanProfile(rowSum, rowCnt, fftH)
+        return Profiles(colProfile, rowProfile)
+    }
+
+    /**
+     * Builds a zero-mean, Hann-windowed, power-of-two padded profile from the
+     * per-index sums and counts. Indices with no samples are filled with the
+     * running mean so a gap does not inject a spectral impulse.
+     */
+    private fun zeroMeanProfile(sum: DoubleArray, cnt: IntArray, fftN: Int): DoubleArray {
+        val n = sum.size
+        val raw = DoubleArray(n)
+        var mean = 0.0
+        var seen = 0
+        for (i in 0 until n) {
+            if (cnt[i] &gt; 0) {
+                raw[i] = sum[i] / cnt[i]
+                mean += raw[i]
+                seen++
+            } else {
+                raw[i] = Double.NaN
+            }
+        }
+        if (seen == 0) return DoubleArray(fftN)
+        mean /= seen
+        for (i in 0 until n) if (raw[i].isNaN()) raw[i] = mean
+
+        val window = FastFourierTransform.hannWindow(n)
+        val windowed = DoubleArray(n) { (raw[it] - mean) * window[it] }
+        val padded = DoubleArray(fftN)
+        System.arraycopy(windowed, 0, padded, 0, n)
+        return FastFourierTransform.magnitudeSpectrum(padded)
+    }
+
+    private fun strongestNonJpegPeak(spectrum: DoubleArray): FastFourierTransform.SpectralPeak? {
+        val peak = FastFourierTransform.findDominantPeak(spectrum) ?: return null
+        if (peak.snr &lt; config.perTileSnrFloor) return null
+        if (isJpegHarmonic(peak.normalizedFrequency)) return null
+        return peak
+    }
+
+    private fun strongestAnyPeak(spectrum: DoubleArray): FastFourierTransform.SpectralPeak? =
+        FastFourierTransform.findDominantPeak(spectrum)
+
+    private fun isJpegHarmonic(freq: Double): Boolean =
+        jpegHarmonics.any { abs(freq - it) &lt;= config.jpegHarmonicGuard }
+
+    /**
+     * p-value of a spectral peak under the null that the periodogram bins are
+     * exponentially distributed (the standard model for a Gaussian-noise
+     * periodogram). For the ratio of one bin to the noise floor, the right-tail
+     * probability of exceeding SNR s across m independent bins is approximately
+     * 1 - (1 - e^-s)^m. This is clamped into (0,1] and never returns 0.
+     */
+    private fun peakPValue(snr: Double, binsConsidered: Int): Double {
+        val m = binsConsidered.coerceAtLeast(1)
+        val s = snr.coerceAtLeast(0.0)
+        // ln P = ln(1 - (1 - e^-s)^m). Compute in log space for stability.
+        val lnSingle = -s
+        val oneMinus = -Math.expm1(lnSingle) // 1 - e^-s
+        if (oneMinus &lt;= 0.0) return 1.0
+        val lnOneMinusPowM = m * ln(oneMinus)
+        val p = -Math.expm1(lnOneMinusPowM) // 1 - (1 - e^-s)^m
+        return p.coerceIn(1e-300, 1.0)
+    }
+
+    private fun buildResultMap(r: Result): Map&lt;String, ForensicValue&gt; {
+        val out = LinkedHashMap&lt;String, ForensicValue&gt;()
+        out[&quot;resampling.verdict&quot;] = ForensicValue.Categorical(r.verdict.name, r.evidenceLabel)
+        out[&quot;resampling.significantTiles&quot;] =
+            ForensicValue.IntegerCount(r.significantTileCount.toLong(), r.evidenceLabel)
+        out[&quot;resampling.coverage.evaluated&quot;] =
+            ForensicValue.IntegerCount(r.coverage.evaluated, r.evidenceLabel)
+        out[&quot;resampling.coverage.expected&quot;] =
+            ForensicValue.IntegerCount(r.coverage.expected, r.evidenceLabel)
+        r.dominantFrequency?.let {
+            out[&quot;resampling.dominantFrequency&quot;] =
+                ForensicValue.Numeric(it, &quot;cycles/sample&quot;, r.evidenceLabel)
+        }
+        r.limitations.forEachIndexed { i, note -&gt;
+            out[&quot;resampling.limitation.$i&quot;] = ForensicValue.Text(note.message, r.evidenceLabel)
+        }
+        return out
+    }
+}
+</code></pre>
+<hr/>
+<h2>Status after Part 2B</h2>
+<table><thead><tr><th>File</th><th>Approx. lines</th><th>Complete</th></tr></thead><tbody><tr><td><code>engines/HeteroscedasticNoiseEngine.kt</code></td><td>620</td><td>✓</td></tr><tr><td><code>engines/ResamplingDetector.kt</code></td><td>430</td><td>✓</td></tr></tbody></table>
+<h3>Contracts this slice assumes from Layer L0 (already delivered in Part 1A)</h3>
+<p>Both engines use <code>ForensicEngine</code>, <code>ForensicImageInput</code> and <code>ForensicValue</code> from <code>.contracts</code>. The two members of <code>ForensicImageInput</code> they touch are <code>nativeLumaPlane: FloatPlane?</code>, <code>registry: PixelBufferRegistry</code>, <code>codec: ImageCodec</code>. If your Part 1A <code>ForensicImageInput</code> does not yet carry a <code>nativeLumaPlane</code>/<code>registry</code> convenience, it is a two-field addition; the plane itself comes from <code>ImagePlanes.lumaFromArgb</code> on the full native decode. I will wire that field explicitly in the Part 2D integration file so nothing is assumed silently.</p>
+<h3>Defects this slice closes</h3>
+<table><thead><tr><th>Defect</th><th>How it is closed</th></tr></thead><tbody><tr><td>D02 verdict without a model</td><td>Neither engine emits a forgery verdict without a fitted model and a cleared threshold; weak evidence returns <code>INCONCLUSIVE</code> with a <code>LimitationNote</code></td></tr><tr><td>D03 Poisson-Gaussian R²=0.0049</td><td>Replaced by an edge-masked, intensity-binned, IRLS <code>Var = a·I + b</code> fit with a reported slope confidence band</td></tr><tr><td>D11 resampling on JPEG grid</td><td>8th rows/columns excluded from the profile and peaks within a guard of 1/16, 1/8, 2/8, 3/8 explicitly rejected and counted</td></tr><tr><td>D21 tail underflow</td><td><code>peakPValue</code> works in log space and clamps to <code>1e-300</code>; FDR control via <code>benjaminiHochberg</code></td></tr><tr><td>D22 no confidence band</td><td><code>NoiseModel.slopeHalfWidth95</code> and <code>slopeRelHalfWidth</code> drive the <code>INCONCLUSIVE</code> gate</td></tr></tbody></table>
+<p>Reply <strong>continue</strong> for Part 2C: <code>CopyMoveEngine.kt</code> — rotation and scale-invariant copy-move forgery detection. Overlapping block descriptors built from rotation-invariant features (radial/Zernike-style moment magnitudes), locality-sensitive bucketing, nearest-neighbour matching, and a 2D affine RANSAC that recovers rotation + scale + translation while rejecting periodic textures (checkerboards, sine gratings) and the lattice harmonics that defeated the earlier shift-vector-only detector.</p></div></body></html>

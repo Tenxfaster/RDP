@@ -1,0 +1,1802 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PHOTO DNA PART 6A — Native 1:1 Bounded-Memory Tile Execution</h1>
+<h2>Summary</h2>
+<p>This part converts PHOTO DNA’s heavy image analysis into a bounded-memory, native-resolution tile pipeline. The goal is simple: a 48 MP image must not be decoded as one huge bitmap unless a caller explicitly chooses that path. The scanner now processes deterministic 1:1 tiles with halo overlap, core ownership, exact coverage accounting, cancellation, and Android <code>BitmapRegionDecoder</code> bridging.</p>
+<p>The design uses Android’s region decoder because it is made for repeatedly decoding rectangular regions from large images and supports JPEG, PNG, WebP and HEIF inputs [8]. The Android source also states that <code>BitmapRegionDecoder</code> serializes native decode access internally, so this implementation keeps one source instance sequential and deterministic [8]. Bitmap reuse is handled carefully: Android’s <code>BitmapFactory.Options.inBitmap</code> support exists for <code>BitmapRegionDecoder</code>, but oversized reuse clips output rather than resizing the destination [9], so this implementation only uses exact-size reuse when it is mathematically safe.</p>
+<p>This is a standalone Path B layer. It does not depend on old PHOTO DNA files. It is pure Kotlin plus Android SDK. Pure contracts contain no <code>android.*</code>; only the bridge file imports Android classes.</p>
+<hr/>
+<h2>Integration Order</h2>
+<ol>
+<li>
+<p>Add the pure files under:</p>
+<ul>
+<li><code>app/src/main/java/com/example/armyalfa/photodna/tiles/TileGeometry.kt</code></li>
+<li><code>app/src/main/java/com/example/armyalfa/photodna/tiles/TilePlanner.kt</code></li>
+<li><code>app/src/main/java/com/example/armyalfa/photodna/tiles/TileExecution.kt</code></li>
+<li><code>app/src/main/java/com/example/armyalfa/photodna/tiles/TiledPixelForensicScanner.kt</code></li>
+</ul>
+</li>
+<li>
+<p>Add the Android bridge under:</p>
+<ul>
+<li><code>app/src/main/java/com/example/armyalfa/photodna/android/AndroidNativeTileSource.kt</code></li>
+</ul>
+</li>
+<li>
+<p>Add the tests under:</p>
+<ul>
+<li><code>app/src/test/java/com/example/armyalfa/photodna/tiles/TilePlannerTest.kt</code></li>
+<li><code>app/src/test/java/com/example/armyalfa/photodna/tiles/TileExecutionTest.kt</code></li>
+</ul>
+</li>
+<li>
+<p>If an older <code>TiledPixelForensicScanner.kt</code> already exists from previous parts, replace it with this version. This version preserves the practical <code>TileRegionSource.decodeRegion(...)</code> contract while adding strict tile planning and execution.</p>
+</li>
+<li>
+<p>Run:</p>
+<ul>
+<li><code>./gradlew testDebugUnitTest</code></li>
+<li><code>./gradlew compileDebugKotlin</code></li>
+</ul>
+</li>
+</ol>
+<hr/>
+<h2>Scientific Rationale</h2>
+<h3>Why tiled native 1:1 execution is required</h3>
+<p>Full-frame ARGB decoding of a 48 MP image costs roughly:</p>
+<table><thead><tr><th>Item</th><th style="text-align:right">Approximate memory</th></tr></thead><tbody><tr><td>Android bitmap pixels, 48,000,000 × 4 bytes</td><td style="text-align:right">183 MiB</td></tr><tr><td>Copied <code>IntArray</code>, 48,000,000 × 4 bytes</td><td style="text-align:right">183 MiB</td></tr><tr><td>Luma/noise/FFT/residual arrays</td><td style="text-align:right">183 MiB to 900+ MiB</td></tr><tr><td>Engine scratch buffers</td><td style="text-align:right">Variable</td></tr></tbody></table>
+<p>That breaks mobile memory limits before scientific analysis begins. A tile pipeline keeps memory bounded by:</p>
+<pre><code class="language-text">peak pixels ≈ (core + 2 × halo)^2
+peak bytes ≈ decodedBitmap + IntArray + engineScratch
+</code></pre>
+<p>With <code>core = 512</code>, <code>halo = 16</code>, one decoded tile is only <code>544 × 544 = 295,936 px</code>, around <code>1.13 MiB</code> per ARGB buffer. The full image is still covered exactly once through tile core ownership.</p>
+<h3>Why halo is needed</h3>
+<p>Many forensic filters need neighboring pixels:</p>
+<ul>
+<li>Laplacian residuals need 1 px to 2 px.</li>
+<li>CFA/LCA/MTF gradients need 2 px to 4 px.</li>
+<li>Resampling profiles need border-safe neighborhoods.</li>
+<li>Copy-move blocks need window overlap.</li>
+<li>DCT/JPEG grid checks need alignment around 8×8 borders.</li>
+</ul>
+<p>The decoded rectangle includes halo; the evaluated rectangle is only the core. This prevents duplicate evidence while still allowing neighborhood-safe computation.</p>
+<h3>Why core ownership matters</h3>
+<p>Every pixel belongs to exactly one tile core. Engines may read halo pixels, but they must report only evidence whose anchor point is inside the core. This avoids:</p>
+<ul>
+<li>double-counted anomalies,</li>
+<li>heatmap seams,</li>
+<li>evidence inflation,</li>
+<li>inconsistent coverage records.</li>
+</ul>
+<h3>Why exact-size bitmap reuse is conservative</h3>
+<p>Android’s source says <code>BitmapRegionDecoder</code> can draw into <code>inBitmap</code>, but it also says if output content is larger than the provided bitmap it clips, and the provided bitmap width/height/config are not changed [9]. Therefore this implementation never uses a reused bitmap unless the decoded output size exactly matches the requested output size at <code>inSampleSize = 1</code>.</p>
+<hr/>
+<h2>Acceptance Gates</h2>
+<table><thead><tr><th>Gate</th><th>Requirement</th><th>Enforced by</th></tr></thead><tbody><tr><td>G1</td><td>No pure-layer Android imports</td><td>Package separation</td></tr><tr><td>G2</td><td>Every core pixel covered exactly once</td><td><code>TilePlanner.validatePlan</code> and tests</td></tr><tr><td>G3</td><td>Decode rectangle always contains core</td><td><code>TilePlanner.buildPlan</code></td></tr><tr><td>G4</td><td>Decode rectangle clipped to image bounds</td><td><code>TileRect.clippedTo</code></td></tr><tr><td>G5</td><td>Memory bounded by tile budget</td><td><code>TilePlannerConfig.maxDecodedPixelsPerTile</code></td></tr><tr><td>G6</td><td>Cancellation does not fake success</td><td><code>ForensicCancellationToken.throwIfCancelled</code></td></tr><tr><td>G7</td><td>Failed/skipped/evaluated states distinct</td><td><code>TileCoverageLedger</code></td></tr><tr><td>G8</td><td>No NaN/Inf in tile metrics</td><td>finite coercion in stats</td></tr><tr><td>G9</td><td>Android bridge does not decode whole image</td><td>only <code>decodeRegion</code></td></tr><tr><td>G10</td><td>Pure-JVM testable core</td><td>JUnit 4 tests</td></tr></tbody></table>
+<hr/>
+<h1>Source Files</h1>
+<h2>File: <code>app/src/main/java/com/example/armyalfa/photodna/tiles/TileGeometry.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.tiles
+
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Immutable integer rectangle using Android-compatible half-open coordinates:
+ * [left, top] inclusive, [right, bottom] exclusive.
+ *
+ * This pure contract intentionally has no android.graphics.Rect dependency.
+ */
+data class TileRect(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+) {
+    init {
+        require(left &gt;= 0) { &quot;left must be &gt;= 0, got $left&quot; }
+        require(top &gt;= 0) { &quot;top must be &gt;= 0, got $top&quot; }
+        require(right &gt;= left) { &quot;right must be &gt;= left, got right=$right left=$left&quot; }
+        require(bottom &gt;= top) { &quot;bottom must be &gt;= top, got bottom=$bottom top=$top&quot; }
+    }
+
+    val width: Int
+        get() = right - left
+
+    val height: Int
+        get() = bottom - top
+
+    val areaLong: Long
+        get() = width.toLong() * height.toLong()
+
+    val isEmpty: Boolean
+        get() = width &lt;= 0 || height &lt;= 0
+
+    fun containsPoint(x: Int, y: Int): Boolean {
+        return x &gt;= left &amp;&amp; x &lt; right &amp;&amp; y &gt;= top &amp;&amp; y &lt; bottom
+    }
+
+    fun containsRect(other: TileRect): Boolean {
+        return other.left &gt;= left &amp;&amp;
+            other.top &gt;= top &amp;&amp;
+            other.right &lt;= right &amp;&amp;
+            other.bottom &lt;= bottom
+    }
+
+    fun intersects(other: TileRect): Boolean {
+        return left &lt; other.right &amp;&amp;
+            right &gt; other.left &amp;&amp;
+            top &lt; other.bottom &amp;&amp;
+            bottom &gt; other.top
+    }
+
+    fun intersection(other: TileRect): TileRect {
+        val l = max(left, other.left)
+        val t = max(top, other.top)
+        val r = min(right, other.right)
+        val b = min(bottom, other.bottom)
+        return if (r &lt;= l || b &lt;= t) TileRect(l, t, l, t) else TileRect(l, t, r, b)
+    }
+
+    fun expandedBy(pixels: Int): TileRect {
+        require(pixels &gt;= 0) { &quot;pixels must be &gt;= 0, got $pixels&quot; }
+        return TileRect(
+            left = left - pixels,
+            top = top - pixels,
+            right = right + pixels,
+            bottom = bottom + pixels
+        ).withNonNegativeOrigin()
+    }
+
+    fun clippedTo(width: Int, height: Int): TileRect {
+        require(width &gt;= 0) { &quot;width must be &gt;= 0, got $width&quot; }
+        require(height &gt;= 0) { &quot;height must be &gt;= 0, got $height&quot; }
+        val l = left.coerceIn(0, width)
+        val t = top.coerceIn(0, height)
+        val r = right.coerceIn(l, width)
+        val b = bottom.coerceIn(t, height)
+        return TileRect(l, t, r, b)
+    }
+
+    fun translated(dx: Int, dy: Int): TileRect {
+        val nl = left.toLong() + dx.toLong()
+        val nt = top.toLong() + dy.toLong()
+        val nr = right.toLong() + dx.toLong()
+        val nb = bottom.toLong() + dy.toLong()
+        require(nl in 0L..Int.MAX_VALUE.toLong()) { &quot;translated left out of range: $nl&quot; }
+        require(nt in 0L..Int.MAX_VALUE.toLong()) { &quot;translated top out of range: $nt&quot; }
+        require(nr in 0L..Int.MAX_VALUE.toLong()) { &quot;translated right out of range: $nr&quot; }
+        require(nb in 0L..Int.MAX_VALUE.toLong()) { &quot;translated bottom out of range: $nb&quot; }
+        return TileRect(nl.toInt(), nt.toInt(), nr.toInt(), nb.toInt())
+    }
+
+    private fun withNonNegativeOrigin(): TileRect {
+        val l = left.coerceAtLeast(0)
+        val t = top.coerceAtLeast(0)
+        val r = right.coerceAtLeast(l)
+        val b = bottom.coerceAtLeast(t)
+        return TileRect(l, t, r, b)
+    }
+
+    companion object {
+        fun fromSize(width: Int, height: Int): TileRect {
+            require(width &gt;= 0) { &quot;width must be &gt;= 0, got $width&quot; }
+            require(height &gt;= 0) { &quot;height must be &gt;= 0, got $height&quot; }
+            return TileRect(0, 0, width, height)
+        }
+    }
+}
+
+/**
+ * One deterministic work unit.
+ *
+ * coreRect:
+ *   Pixels owned by this tile. Evidence anchored here may be emitted.
+ *
+ * decodeRect:
+ *   Pixels decoded for this tile. It includes halo around the core and is clipped to the image.
+ *   Engines may read this region for neighborhood context, but must not report halo-only anchors.
+ */
+data class ForensicTile(
+    val tileId: Int,
+    val row: Int,
+    val col: Int,
+    val coreRect: TileRect,
+    val decodeRect: TileRect,
+    val haloPx: Int
+) {
+    init {
+        require(tileId &gt;= 0) { &quot;tileId must be &gt;= 0, got $tileId&quot; }
+        require(row &gt;= 0) { &quot;row must be &gt;= 0, got $row&quot; }
+        require(col &gt;= 0) { &quot;col must be &gt;= 0, got $col&quot; }
+        require(haloPx &gt;= 0) { &quot;haloPx must be &gt;= 0, got $haloPx&quot; }
+        require(!coreRect.isEmpty) { &quot;coreRect must not be empty&quot; }
+        require(!decodeRect.isEmpty) { &quot;decodeRect must not be empty&quot; }
+        require(decodeRect.containsRect(coreRect)) {
+            &quot;decodeRect must contain coreRect; decode=$decodeRect core=$coreRect&quot;
+        }
+    }
+
+    val decodeOffsetX: Int
+        get() = coreRect.left - decodeRect.left
+
+    val decodeOffsetY: Int
+        get() = coreRect.top - decodeRect.top
+
+    fun globalToDecodeX(globalX: Int): Int = globalX - decodeRect.left
+
+    fun globalToDecodeY(globalY: Int): Int = globalY - decodeRect.top
+
+    fun decodeToGlobalX(localX: Int): Int = localX + decodeRect.left
+
+    fun decodeToGlobalY(localY: Int): Int = localY + decodeRect.top
+
+    fun isCoreGlobalPoint(globalX: Int, globalY: Int): Boolean {
+        return coreRect.containsPoint(globalX, globalY)
+    }
+
+    fun isCoreDecodePoint(localX: Int, localY: Int): Boolean {
+        val gx = decodeToGlobalX(localX)
+        val gy = decodeToGlobalY(localY)
+        return coreRect.containsPoint(gx, gy)
+    }
+}
+
+/**
+ * Decoded tile pixels.
+ *
+ * rect is the source-image rectangle represented by pixels.
+ * pixels are ARGB_8888 packed Int values, row-major.
+ */
+data class TilePixelWindow(
+    val rect: TileRect,
+    val width: Int,
+    val height: Int,
+    val pixels: IntArray,
+    val sampleSize: Int
+) {
+    init {
+        require(width &gt; 0) { &quot;width must be &gt; 0, got $width&quot; }
+        require(height &gt; 0) { &quot;height must be &gt; 0, got $height&quot; }
+        require(sampleSize &gt;= 1) { &quot;sampleSize must be &gt;= 1, got $sampleSize&quot; }
+        require(pixels.size == width * height) {
+            &quot;pixels.size=${pixels.size} does not match width*height=${width * height}&quot;
+        }
+    }
+
+    fun argbAtLocal(x: Int, y: Int): Int {
+        require(x in 0 until width) { &quot;x out of range: $x for width=$width&quot; }
+        require(y in 0 until height) { &quot;y out of range: $y for height=$height&quot; }
+        return pixels[y * width + x]
+    }
+
+    fun argbAtGlobal(globalX: Int, globalY: Int): Int {
+        require(rect.containsPoint(globalX, globalY)) {
+            &quot;global point ($globalX,$globalY) is outside decoded rect $rect&quot;
+        }
+        return argbAtLocal(globalX - rect.left, globalY - rect.top)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TilePixelWindow) return false
+        if (rect != other.rect) return false
+        if (width != other.width) return false
+        if (height != other.height) return false
+        if (sampleSize != other.sampleSize) return false
+        return pixels.contentEquals(other.pixels)
+    }
+
+    override fun hashCode(): Int {
+        var result = rect.hashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + sampleSize
+        result = 31 * result + pixels.contentHashCode()
+        return result
+    }
+}
+
+/**
+ * Pure source contract. Android implementations live in a separate package.
+ */
+interface RegionPixelSource {
+    val width: Int
+    val height: Int
+    val sourceLabel: String
+
+    /**
+     * Decode rect from the original image into ARGB_8888 pixels.
+     * Returns null only when the decoder cannot provide the requested region.
+     */
+    fun decodeRegion(rect: TileRect, sampleSize: Int = 1): TilePixelWindow?
+}
+
+/**
+ * Compatibility contract used by older engines that already consume IntArray region pixels.
+ * New code should prefer RegionPixelSource + TilePixelWindow because it carries rect/sample metadata.
+ */
+interface IntArrayTileRegionSource {
+    val width: Int
+    val height: Int
+
+    fun decodeRegion(
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        inSampleSize: Int = 1
+    ): IntArray?
+}
+
+fun RegionPixelSource.asIntArrayTileRegionSource(): IntArrayTileRegionSource {
+    val source = this
+    return object : IntArrayTileRegionSource {
+        override val width: Int
+            get() = source.width
+
+        override val height: Int
+            get() = source.height
+
+        override fun decodeRegion(
+            left: Int,
+            top: Int,
+            right: Int,
+            bottom: Int,
+            inSampleSize: Int
+        ): IntArray? {
+            if (right &lt;= left || bottom &lt;= top) return null
+            val rect = TileRect(left, top, right, bottom).clippedTo(source.width, source.height)
+            if (rect.isEmpty) return null
+            return source.decodeRegion(rect, inSampleSize)?.pixels
+        }
+    }
+}
+
+object PixelMath {
+    fun checkedPixelCount(width: Int, height: Int): Int {
+        require(width &gt; 0) { &quot;width must be &gt; 0, got $width&quot; }
+        require(height &gt; 0) { &quot;height must be &gt; 0, got $height&quot; }
+        val count = width.toLong() * height.toLong()
+        require(count &lt;= Int.MAX_VALUE.toLong()) {
+            &quot;pixel count exceeds Int.MAX_VALUE: $width x $height = $count&quot;
+        }
+        return count.toInt()
+    }
+
+    fun argbToLuma255(argb: Int): Double {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        return 0.299 * r.toDouble() + 0.587 * g.toDouble() + 0.114 * b.toDouble()
+    }
+
+    fun estimateArgbBytes(pixelCount: Long): Long {
+        require(pixelCount &gt;= 0L) { &quot;pixelCount must be &gt;= 0, got $pixelCount&quot; }
+        return pixelCount * 4L
+    }
+}
+</code></pre>
+<hr/>
+<h2>File: <code>app/src/main/java/com/example/armyalfa/photodna/tiles/TilePlanner.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.tiles
+
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+data class TilePlannerConfig(
+    val coreSizePx: Int = 512,
+    val haloPx: Int = 16,
+    val maxDecodedPixelsPerTile: Int = 1_048_576,
+    val requireEightPixelAlignment: Boolean = true
+) {
+    init {
+        require(coreSizePx &gt;= 32) { &quot;coreSizePx must be &gt;= 32, got $coreSizePx&quot; }
+        require(haloPx &gt;= 0) { &quot;haloPx must be &gt;= 0, got $haloPx&quot; }
+        require(maxDecodedPixelsPerTile &gt;= 64 * 64) {
+            &quot;maxDecodedPixelsPerTile must be &gt;= 4096, got $maxDecodedPixelsPerTile&quot;
+        }
+        val worstSide = coreSizePx.toLong() + 2L * haloPx.toLong()
+        val worstPixels = worstSide * worstSide
+        require(worstPixels &lt;= maxDecodedPixelsPerTile.toLong()) {
+            &quot;coreSizePx + 2*haloPx exceeds maxDecodedPixelsPerTile: side=$worstSide pixels=$worstPixels budget=$maxDecodedPixelsPerTile&quot;
+        }
+    }
+
+    val alignedCoreSizePx: Int
+        get() {
+            if (!requireEightPixelAlignment) return coreSizePx
+            return max(32, coreSizePx - (coreSizePx % 8))
+        }
+
+    companion object {
+        fun fromMemoryBudget(
+            memoryBudgetBytes: Long,
+            haloPx: Int = 16,
+            scratchMultiplier: Double = 6.0,
+            requireEightPixelAlignment: Boolean = true,
+            minCore: Int = 128,
+            maxCore: Int = 1024
+        ): TilePlannerConfig {
+            require(memoryBudgetBytes &gt;= 1L shl 20) {
+                &quot;memoryBudgetBytes must be at least 1 MiB, got $memoryBudgetBytes&quot;
+            }
+            require(haloPx &gt;= 0) { &quot;haloPx must be &gt;= 0, got $haloPx&quot; }
+            require(scratchMultiplier &gt;= 2.0 &amp;&amp; scratchMultiplier.isFinite()) {
+                &quot;scratchMultiplier must be finite and &gt;= 2.0, got $scratchMultiplier&quot;
+            }
+            require(minCore &gt;= 32) { &quot;minCore must be &gt;= 32, got $minCore&quot; }
+            require(maxCore &gt;= minCore) { &quot;maxCore must be &gt;= minCore, got maxCore=$maxCore minCore=$minCore&quot; }
+
+            val bytesPerPixelBudget = 4.0 * scratchMultiplier
+            val maxDecodedPixels = max(4096, (memoryBudgetBytes / bytesPerPixelBudget).toInt())
+            val maxSideWithHalo = sqrt(maxDecodedPixels.toDouble()).toInt().coerceAtLeast(64)
+            val rawCore = (maxSideWithHalo - 2 * haloPx).coerceIn(minCore, maxCore)
+            val alignedCore = if (requireEightPixelAlignment) {
+                max(32, rawCore - (rawCore % 8))
+            } else {
+                rawCore
+            }
+            val decodedSide = alignedCore + 2 * haloPx
+            val decodedPixels = decodedSide * decodedSide
+            return TilePlannerConfig(
+                coreSizePx = alignedCore,
+                haloPx = haloPx,
+                maxDecodedPixelsPerTile = max(maxDecodedPixels, decodedPixels),
+                requireEightPixelAlignment = requireEightPixelAlignment
+            )
+        }
+    }
+}
+
+data class TilePlan(
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val config: TilePlannerConfig,
+    val tiles: List&lt;ForensicTile&gt;
+) {
+    init {
+        require(imageWidth &gt; 0) { &quot;imageWidth must be &gt; 0, got $imageWidth&quot; }
+        require(imageHeight &gt; 0) { &quot;imageHeight must be &gt; 0, got $imageHeight&quot; }
+        require(tiles.isNotEmpty()) { &quot;tiles must not be empty&quot; }
+        TilePlanner.validatePlan(this)
+    }
+
+    val imageAreaLong: Long
+        get() = imageWidth.toLong() * imageHeight.toLong()
+
+    val rows: Int
+        get() = tiles.maxOf { it.row } + 1
+
+    val cols: Int
+        get() = tiles.maxOf { it.col } + 1
+
+    val expectedCorePixelCount: Long
+        get() = tiles.sumOf { it.coreRect.areaLong }
+
+    val maxDecodedPixelCount: Long
+        get() = tiles.maxOf { it.decodeRect.areaLong }
+
+    fun tileById(tileId: Int): ForensicTile {
+        return tiles.first { it.tileId == tileId }
+    }
+}
+
+object TilePlanner {
+    fun buildPlan(
+        imageWidth: Int,
+        imageHeight: Int,
+        config: TilePlannerConfig = TilePlannerConfig()
+    ): TilePlan {
+        require(imageWidth &gt; 0) { &quot;imageWidth must be &gt; 0, got $imageWidth&quot; }
+        require(imageHeight &gt; 0) { &quot;imageHeight must be &gt; 0, got $imageHeight&quot; }
+
+        val full = TileRect.fromSize(imageWidth, imageHeight)
+        val core = config.alignedCoreSizePx
+        val cols = ceil(imageWidth.toDouble() / core.toDouble()).toInt().coerceAtLeast(1)
+        val rows = ceil(imageHeight.toDouble() / core.toDouble()).toInt().coerceAtLeast(1)
+        val tiles = ArrayList&lt;ForensicTile&gt;(rows * cols)
+        var tileId = 0
+
+        for (row in 0 until rows) {
+            val top = row * core
+            val bottom = min(imageHeight, top + core)
+            for (col in 0 until cols) {
+                val left = col * core
+                val right = min(imageWidth, left + core)
+                val coreRect = TileRect(left, top, right, bottom)
+                val decodeRect = TileRect(
+                    left = (left - config.haloPx).coerceAtLeast(0),
+                    top = (top - config.haloPx).coerceAtLeast(0),
+                    right = (right + config.haloPx).coerceAtMost(imageWidth),
+                    bottom = (bottom + config.haloPx).coerceAtMost(imageHeight)
+                ).intersection(full)
+
+                require(decodeRect.areaLong &lt;= config.maxDecodedPixelsPerTile.toLong()) {
+                    &quot;decoded tile exceeds pixel budget: tile=$tileId decodedPixels=${decodeRect.areaLong} budget=${config.maxDecodedPixelsPerTile}&quot;
+                }
+
+                tiles.add(
+                    ForensicTile(
+                        tileId = tileId,
+                        row = row,
+                        col = col,
+                        coreRect = coreRect,
+                        decodeRect = decodeRect,
+                        haloPx = config.haloPx
+                    )
+                )
+                tileId++
+            }
+        }
+
+        return TilePlan(
+            imageWidth = imageWidth,
+            imageHeight = imageHeight,
+            config = config,
+            tiles = tiles
+        )
+    }
+
+    fun validatePlan(plan: TilePlan) {
+        validateGeometry(plan)
+        validateCoverageByGrid(plan)
+    }
+
+    private fun validateGeometry(plan: TilePlan) {
+        val full = TileRect.fromSize(plan.imageWidth, plan.imageHeight)
+        var expectedTileId = 0
+
+        for (tile in plan.tiles) {
+            require(tile.tileId == expectedTileId) {
+                &quot;tileId sequence broken: expected=$expectedTileId actual=${tile.tileId}&quot;
+            }
+            expectedTileId++
+
+            require(full.containsRect(tile.coreRect)) {
+                &quot;tile core outside image: tile=${tile.tileId} core=${tile.coreRect} image=$full&quot;
+            }
+            require(full.containsRect(tile.decodeRect)) {
+                &quot;tile decode outside image: tile=${tile.tileId} decode=${tile.decodeRect} image=$full&quot;
+            }
+            require(tile.decodeRect.containsRect(tile.coreRect)) {
+                &quot;decode rect does not contain core: tile=${tile.tileId}&quot;
+            }
+            require(tile.decodeRect.areaLong &lt;= plan.config.maxDecodedPixelsPerTile.toLong()) {
+                &quot;decode rect exceeds budget: tile=${tile.tileId} pixels=${tile.decodeRect.areaLong}&quot;
+            }
+        }
+    }
+
+    private fun validateCoverageByGrid(plan: TilePlan) {
+        val core = plan.config.alignedCoreSizePx
+        val expectedCols = ceil(plan.imageWidth.toDouble() / core.toDouble()).toInt().coerceAtLeast(1)
+        val expectedRows = ceil(plan.imageHeight.toDouble() / core.toDouble()).toInt().coerceAtLeast(1)
+        require(plan.tiles.size == expectedCols * expectedRows) {
+            &quot;tile count mismatch: got=${plan.tiles.size} expected=${expectedCols * expectedRows}&quot;
+        }
+
+        var sumArea = 0L
+        val seen = HashSet&lt;Pair&lt;Int, Int&gt;&gt;(plan.tiles.size)
+
+        for (tile in plan.tiles) {
+            require(seen.add(tile.row to tile.col)) {
+                &quot;duplicate tile row/col: row=${tile.row} col=${tile.col}&quot;
+            }
+
+            val expectedLeft = tile.col * core
+            val expectedTop = tile.row * core
+            val expectedRight = min(plan.imageWidth, expectedLeft + core)
+            val expectedBottom = min(plan.imageHeight, expectedTop + core)
+            val expectedCore = TileRect(expectedLeft, expectedTop, expectedRight, expectedBottom)
+
+            require(tile.coreRect == expectedCore) {
+                &quot;non-grid core rect for tile=${tile.tileId}: got=${tile.coreRect} expected=$expectedCore&quot;
+            }
+
+            sumArea += tile.coreRect.areaLong
+        }
+
+        val expectedArea = plan.imageWidth.toLong() * plan.imageHeight.toLong()
+        require(sumArea == expectedArea) {
+            &quot;core coverage area mismatch: got=$sumArea expected=$expectedArea&quot;
+        }
+    }
+}
+
+enum class TileCoverageState {
+    EVALUATED,
+    SKIPPED_UNSUPPORTED,
+    SKIPPED_DECODE_FAILED,
+    SKIPPED_CANCELLED,
+    FAILED_EXCEPTION
+}
+
+data class TileCoverageRecord(
+    val tileId: Int,
+    val corePixels: Long,
+    val state: TileCoverageState,
+    val evaluatedPixels: Long,
+    val skippedPixels: Long,
+    val failureMessage: String?
+) {
+    init {
+        require(tileId &gt;= 0) { &quot;tileId must be &gt;= 0, got $tileId&quot; }
+        require(corePixels &gt;= 0L) { &quot;corePixels must be &gt;= 0, got $corePixels&quot; }
+        require(evaluatedPixels &gt;= 0L) { &quot;evaluatedPixels must be &gt;= 0, got $evaluatedPixels&quot; }
+        require(skippedPixels &gt;= 0L) { &quot;skippedPixels must be &gt;= 0, got $skippedPixels&quot; }
+        require(evaluatedPixels + skippedPixels == corePixels) {
+            &quot;coverage invariant failed for tile=$tileId: evaluated=$evaluatedPixels skipped=$skippedPixels core=$corePixels&quot;
+        }
+        if (state == TileCoverageState.EVALUATED) {
+            require(evaluatedPixels == corePixels) {
+                &quot;EVALUATED tile must account all core pixels as evaluated&quot;
+            }
+        } else {
+            require(skippedPixels == corePixels || evaluatedPixels &lt; corePixels) {
+                &quot;non-evaluated tile must not claim full clean evaluation&quot;
+            }
+        }
+    }
+}
+
+class TileCoverageLedger(private val expectedPixels: Long) {
+    init {
+        require(expectedPixels &gt;= 0L) { &quot;expectedPixels must be &gt;= 0, got $expectedPixels&quot; }
+    }
+
+    private val mutableRecords = ArrayList&lt;TileCoverageRecord&gt;()
+    val records: List&lt;TileCoverageRecord&gt;
+        get() = mutableRecords.toList()
+
+    fun markEvaluated(tile: ForensicTile) {
+        add(
+            TileCoverageRecord(
+                tileId = tile.tileId,
+                corePixels = tile.coreRect.areaLong,
+                state = TileCoverageState.EVALUATED,
+                evaluatedPixels = tile.coreRect.areaLong,
+                skippedPixels = 0L,
+                failureMessage = null
+            )
+        )
+    }
+
+    fun markSkipped(tile: ForensicTile, state: TileCoverageState, message: String?) {
+        require(state != TileCoverageState.EVALUATED) {
+            &quot;markSkipped cannot use EVALUATED state&quot;
+        }
+        add(
+            TileCoverageRecord(
+                tileId = tile.tileId,
+                corePixels = tile.coreRect.areaLong,
+                state = state,
+                evaluatedPixels = 0L,
+                skippedPixels = tile.coreRect.areaLong,
+                failureMessage = message
+            )
+        )
+    }
+
+    fun markPartiallyEvaluated(
+        tile: ForensicTile,
+        evaluatedPixels: Long,
+        state: TileCoverageState,
+        message: String?
+    ) {
+        require(state != TileCoverageState.EVALUATED) {
+            &quot;partial non-complete evaluation must use a non-EVALUATED state&quot;
+        }
+        require(evaluatedPixels in 0L..tile.coreRect.areaLong) {
+            &quot;evaluatedPixels out of range: $evaluatedPixels for tile core=${tile.coreRect.areaLong}&quot;
+        }
+        add(
+            TileCoverageRecord(
+                tileId = tile.tileId,
+                corePixels = tile.coreRect.areaLong,
+                state = state,
+                evaluatedPixels = evaluatedPixels,
+                skippedPixels = tile.coreRect.areaLong - evaluatedPixels,
+                failureMessage = message
+            )
+        )
+    }
+
+    private fun add(record: TileCoverageRecord) {
+        require(mutableRecords.none { it.tileId == record.tileId }) {
+            &quot;tile coverage already recorded for tileId=${record.tileId}&quot;
+        }
+        mutableRecords.add(record)
+    }
+
+    fun summary(): TileCoverageSummary {
+        val evaluated = mutableRecords.sumOf { it.evaluatedPixels }
+        val skipped = mutableRecords.sumOf { it.skippedPixels }
+        val seenCore = mutableRecords.sumOf { it.corePixels }
+        return TileCoverageSummary(
+            expectedPixels = expectedPixels,
+            recordedCorePixels = seenCore,
+            evaluatedPixels = evaluated,
+            skippedPixels = skipped,
+            evaluatedTileCount = mutableRecords.count { it.state == TileCoverageState.EVALUATED },
+            skippedTileCount = mutableRecords.count { it.state != TileCoverageState.EVALUATED },
+            complete = seenCore == expectedPixels &amp;&amp; evaluated + skipped == expectedPixels
+        )
+    }
+
+    fun requireComplete() {
+        val s = summary()
+        require(s.complete) {
+            &quot;coverage incomplete: expected=${s.expectedPixels} recordedCore=${s.recordedCorePixels} evaluated=${s.evaluatedPixels} skipped=${s.skippedPixels}&quot;
+        }
+    }
+}
+
+data class TileCoverageSummary(
+    val expectedPixels: Long,
+    val recordedCorePixels: Long,
+    val evaluatedPixels: Long,
+    val skippedPixels: Long,
+    val evaluatedTileCount: Int,
+    val skippedTileCount: Int,
+    val complete: Boolean
+)
+</code></pre>
+<hr/>
+<h2>File: <code>app/src/main/java/com/example/armyalfa/photodna/tiles/TileExecution.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.tiles
+
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+import kotlin.math.min
+
+class ForensicCancellationException(message: String) : RuntimeException(message)
+
+class ForensicCancellationToken {
+    private val cancelled = AtomicBoolean(false)
+
+    fun cancel() {
+        cancelled.set(true)
+    }
+
+    fun isCancellationRequested(): Boolean = cancelled.get()
+
+    fun throwIfCancelled() {
+        if (cancelled.get()) {
+            throw ForensicCancellationException(&quot;Tile execution cancelled&quot;)
+        }
+    }
+}
+
+data class TileAnalyzerContext(
+    val plan: TilePlan,
+    val tile: ForensicTile,
+    val window: TilePixelWindow
+) {
+    init {
+        require(window.rect == tile.decodeRect) {
+            &quot;decoded window rect must match tile.decodeRect; window=${window.rect} tile=${tile.decodeRect}&quot;
+        }
+    }
+
+    val coreLocalLeft: Int
+        get() = tile.coreRect.left - tile.decodeRect.left
+
+    val coreLocalTop: Int
+        get() = tile.coreRect.top - tile.decodeRect.top
+
+    val coreLocalRight: Int
+        get() = tile.coreRect.right - tile.decodeRect.left
+
+    val coreLocalBottom: Int
+        get() = tile.coreRect.bottom - tile.decodeRect.top
+
+    fun forEachCorePixel(block: (globalX: Int, globalY: Int, localX: Int, localY: Int, argb: Int) -&gt; Unit) {
+        for (gy in tile.coreRect.top until tile.coreRect.bottom) {
+            val ly = gy - tile.decodeRect.top
+            for (gx in tile.coreRect.left until tile.coreRect.right) {
+                val lx = gx - tile.decodeRect.left
+                block(gx, gy, lx, ly, window.pixels[ly * window.width + lx])
+            }
+        }
+    }
+
+    fun safeNeighborhoodRect(radius: Int): TileRect {
+        require(radius &gt;= 0) { &quot;radius must be &gt;= 0, got $radius&quot; }
+        val l = max(tile.coreRect.left, tile.decodeRect.left + radius)
+        val t = max(tile.coreRect.top, tile.decodeRect.top + radius)
+        val r = min(tile.coreRect.right, tile.decodeRect.right - radius)
+        val b = min(tile.coreRect.bottom, tile.decodeRect.bottom - radius)
+        return if (r &lt;= l || b &lt;= t) TileRect(l, t, l, t) else TileRect(l, t, r, b)
+    }
+
+    fun lumaAtLocal(x: Int, y: Int): Double {
+        return PixelMath.argbToLuma255(window.argbAtLocal(x, y))
+    }
+
+    fun lumaAtGlobal(x: Int, y: Int): Double {
+        return PixelMath.argbToLuma255(window.argbAtGlobal(x, y))
+    }
+}
+
+data class TileAnalyzerResult(
+    val evaluatedCorePixels: Long,
+    val metrics: Map&lt;String, Double&gt;,
+    val warnings: List&lt;String&gt; = emptyList()
+) {
+    init {
+        require(evaluatedCorePixels &gt;= 0L) {
+            &quot;evaluatedCorePixels must be &gt;= 0, got $evaluatedCorePixels&quot;
+        }
+        for ((key, value) in metrics) {
+            require(key.isNotBlank()) { &quot;metric key must not be blank&quot; }
+            require(value.isFinite()) { &quot;metric $key must be finite, got $value&quot; }
+        }
+    }
+
+    companion object {
+        fun fullTile(tile: ForensicTile, metrics: Map&lt;String, Double&gt; = emptyMap()): TileAnalyzerResult {
+            return TileAnalyzerResult(tile.coreRect.areaLong, metrics)
+        }
+    }
+}
+
+fun interface TileAnalyzer {
+    fun analyze(context: TileAnalyzerContext): TileAnalyzerResult
+}
+
+data class BoundedTileExecutionReport(
+    val sourceLabel: String,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val tileCount: Int,
+    val coverage: TileCoverageSummary,
+    val perTileMetrics: List&lt;TileExecutionMetric&gt;,
+    val warnings: List&lt;String&gt;
+) {
+    init {
+        require(imageWidth &gt; 0) { &quot;imageWidth must be &gt; 0, got $imageWidth&quot; }
+        require(imageHeight &gt; 0) { &quot;imageHeight must be &gt; 0, got $imageHeight&quot; }
+        require(tileCount &gt;= 0) { &quot;tileCount must be &gt;= 0, got $tileCount&quot; }
+    }
+
+    fun weightedMean(metricName: String): Double? {
+        var weighted = 0.0
+        var weight = 0.0
+        for (m in perTileMetrics) {
+            val v = m.metrics[metricName] ?: continue
+            val w = m.evaluatedCorePixels.toDouble()
+            if (v.isFinite() &amp;&amp; w &gt; 0.0) {
+                weighted += v * w
+                weight += w
+            }
+        }
+        return if (weight &gt; 0.0) weighted / weight else null
+    }
+}
+
+data class TileExecutionMetric(
+    val tileId: Int,
+    val coreRect: TileRect,
+    val decodeRect: TileRect,
+    val evaluatedCorePixels: Long,
+    val metrics: Map&lt;String, Double&gt;
+) {
+    init {
+        require(tileId &gt;= 0) { &quot;tileId must be &gt;= 0, got $tileId&quot; }
+        require(evaluatedCorePixels &gt;= 0L) { &quot;evaluatedCorePixels must be &gt;= 0, got $evaluatedCorePixels&quot; }
+        for ((key, value) in metrics) {
+            require(key.isNotBlank()) { &quot;metric key must not be blank&quot; }
+            require(value.isFinite()) { &quot;metric $key must be finite, got $value&quot; }
+        }
+    }
+}
+
+class BoundedTileRunner(
+    private val cancellationToken: ForensicCancellationToken = ForensicCancellationToken()
+) {
+    fun run(
+        source: RegionPixelSource,
+        config: TilePlannerConfig,
+        analyzer: TileAnalyzer
+    ): BoundedTileExecutionReport {
+        require(source.width &gt; 0) { &quot;source.width must be &gt; 0, got ${source.width}&quot; }
+        require(source.height &gt; 0) { &quot;source.height must be &gt; 0, got ${source.height}&quot; }
+
+        val plan = TilePlanner.buildPlan(source.width, source.height, config)
+        return run(source, plan, analyzer)
+    }
+
+    fun run(
+        source: RegionPixelSource,
+        plan: TilePlan,
+        analyzer: TileAnalyzer
+    ): BoundedTileExecutionReport {
+        require(source.width == plan.imageWidth) {
+            &quot;source width ${source.width} does not match plan width ${plan.imageWidth}&quot;
+        }
+        require(source.height == plan.imageHeight) {
+            &quot;source height ${source.height} does not match plan height ${plan.imageHeight}&quot;
+        }
+
+        val ledger = TileCoverageLedger(plan.expectedCorePixelCount)
+        val metrics = ArrayList&lt;TileExecutionMetric&gt;(plan.tiles.size)
+        val warnings = ArrayList&lt;String&gt;()
+
+        for (tile in plan.tiles) {
+            cancellationToken.throwIfCancelled()
+
+            val window = try {
+                source.decodeRegion(tile.decodeRect, sampleSize = 1)
+            } catch (cancelled: ForensicCancellationException) {
+                ledger.markSkipped(tile, TileCoverageState.SKIPPED_CANCELLED, cancelled.message)
+                throw cancelled
+            } catch (t: Throwable) {
+                ledger.markSkipped(tile, TileCoverageState.SKIPPED_DECODE_FAILED, t.message ?: t.javaClass.name)
+                warnings.add(&quot;Tile ${tile.tileId} decode failed: ${t.message ?: t.javaClass.name}&quot;)
+                null
+            }
+
+            if (window == null) {
+                if (ledger.records.none { it.tileId == tile.tileId }) {
+                    ledger.markSkipped(tile, TileCoverageState.SKIPPED_DECODE_FAILED, &quot;decodeRegion returned null&quot;)
+                }
+                continue
+            }
+
+            if (window.rect != tile.decodeRect || window.width != tile.decodeRect.width || window.height != tile.decodeRect.height) {
+                ledger.markSkipped(
+                    tile = tile,
+                    state = TileCoverageState.SKIPPED_DECODE_FAILED,
+                    message = &quot;decoded window shape mismatch: rect=${window.rect} size=${window.width}x${window.height} expected=${tile.decodeRect}&quot;
+                )
+                warnings.add(&quot;Tile ${tile.tileId} skipped due to decoded window shape mismatch&quot;)
+                continue
+            }
+
+            val result = try {
+                val context = TileAnalyzerContext(plan, tile, window)
+                analyzer.analyze(context)
+            } catch (cancelled: ForensicCancellationException) {
+                ledger.markSkipped(tile, TileCoverageState.SKIPPED_CANCELLED, cancelled.message)
+                throw cancelled
+            } catch (t: Throwable) {
+                ledger.markSkipped(tile, TileCoverageState.FAILED_EXCEPTION, t.message ?: t.javaClass.name)
+                warnings.add(&quot;Tile ${tile.tileId} analysis failed: ${t.message ?: t.javaClass.name}&quot;)
+                null
+            }
+
+            if (result == null) continue
+
+            if (result.evaluatedCorePixels == tile.coreRect.areaLong) {
+                ledger.markEvaluated(tile)
+            } else {
+                ledger.markPartiallyEvaluated(
+                    tile = tile,
+                    evaluatedPixels = result.evaluatedCorePixels.coerceIn(0L, tile.coreRect.areaLong),
+                    state = TileCoverageState.SKIPPED_UNSUPPORTED,
+                    message = &quot;analyzer evaluated partial tile core&quot;
+                )
+            }
+
+            warnings.addAll(result.warnings.map { &quot;Tile ${tile.tileId}: $it&quot; })
+            metrics.add(
+                TileExecutionMetric(
+                    tileId = tile.tileId,
+                    coreRect = tile.coreRect,
+                    decodeRect = tile.decodeRect,
+                    evaluatedCorePixels = result.evaluatedCorePixels,
+                    metrics = result.metrics
+                )
+            )
+        }
+
+        ledger.requireComplete()
+
+        return BoundedTileExecutionReport(
+            sourceLabel = source.sourceLabel,
+            imageWidth = plan.imageWidth,
+            imageHeight = plan.imageHeight,
+            tileCount = plan.tiles.size,
+            coverage = ledger.summary(),
+            perTileMetrics = metrics,
+            warnings = warnings
+        )
+    }
+}
+
+/**
+ * Deterministic analyzer used as a reference implementation and test vector.
+ * It computes luma mean and variance over core pixels only.
+ */
+object CoreLumaStatisticsAnalyzer : TileAnalyzer {
+    override fun analyze(context: TileAnalyzerContext): TileAnalyzerResult {
+        var n = 0L
+        var mean = 0.0
+        var m2 = 0.0
+        var minLuma = Double.POSITIVE_INFINITY
+        var maxLuma = Double.NEGATIVE_INFINITY
+
+        context.forEachCorePixel { _, _, _, _, argb -&gt;
+            val v = PixelMath.argbToLuma255(argb)
+            if (!v.isFinite()) return@forEachCorePixel
+            n++
+            val delta = v - mean
+            mean += delta / n.toDouble()
+            val delta2 = v - mean
+            m2 += delta * delta2
+            if (v &lt; minLuma) minLuma = v
+            if (v &gt; maxLuma) maxLuma = v
+        }
+
+        if (n &lt;= 0L) {
+            return TileAnalyzerResult(
+                evaluatedCorePixels = 0L,
+                metrics = mapOf(
+                    &quot;core_luma_mean&quot; to 0.0,
+                    &quot;core_luma_variance&quot; to 0.0,
+                    &quot;core_luma_min&quot; to 0.0,
+                    &quot;core_luma_max&quot; to 0.0
+                ),
+                warnings = listOf(&quot;no finite core luma samples&quot;)
+            )
+        }
+
+        val variance = if (n &gt; 1L) m2 / (n - 1L).toDouble() else 0.0
+        return TileAnalyzerResult(
+            evaluatedCorePixels = context.tile.coreRect.areaLong,
+            metrics = mapOf(
+                &quot;core_luma_mean&quot; to mean.coerceFinite(),
+                &quot;core_luma_variance&quot; to variance.coerceFinite(),
+                &quot;core_luma_min&quot; to minLuma.coerceFinite(),
+                &quot;core_luma_max&quot; to maxLuma.coerceFinite()
+            )
+        )
+    }
+
+    private fun Double.coerceFinite(): Double {
+        return if (isFinite()) this else 0.0
+    }
+}
+</code></pre>
+<hr/>
+<h2>File: <code>app/src/main/java/com/example/armyalfa/photodna/tiles/TiledPixelForensicScanner.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.tiles
+
+/**
+ * Public compatibility facade for engines that already reference
+ * TiledPixelForensicScanner.TileRegionSource.
+ *
+ * This file intentionally keeps the old practical shape:
+ *   decodeRegion(left, top, right, bottom, inSampleSize): IntArray?
+ *
+ * New bounded-memory execution should use:
+ *   RegionPixelSource + TilePlanner + BoundedTileRunner
+ */
+object TiledPixelForensicScanner {
+    interface TileRegionSource {
+        val width: Int
+        val height: Int
+
+        fun decodeRegion(
+            left: Int,
+            top: Int,
+            right: Int,
+            bottom: Int,
+            inSampleSize: Int = 1
+        ): IntArray?
+    }
+
+    data class ScanConfig(
+        val coreSizePx: Int = 512,
+        val haloPx: Int = 16,
+        val maxDecodedPixelsPerTile: Int = 1_048_576,
+        val requireEightPixelAlignment: Boolean = true
+    ) {
+        fun toPlannerConfig(): TilePlannerConfig {
+            return TilePlannerConfig(
+                coreSizePx = coreSizePx,
+                haloPx = haloPx,
+                maxDecodedPixelsPerTile = maxDecodedPixelsPerTile,
+                requireEightPixelAlignment = requireEightPixelAlignment
+            )
+        }
+    }
+
+    data class ScanReport(
+        val width: Int,
+        val height: Int,
+        val tileCount: Int,
+        val evaluatedPixels: Long,
+        val skippedPixels: Long,
+        val warnings: List&lt;String&gt;,
+        val weightedLumaMean: Double?,
+        val weightedLumaVariance: Double?
+    )
+
+    fun fromRegionPixelSource(source: RegionPixelSource): TileRegionSource {
+        val adapter = source.asIntArrayTileRegionSource()
+        return object : TileRegionSource {
+            override val width: Int
+                get() = adapter.width
+
+            override val height: Int
+                get() = adapter.height
+
+            override fun decodeRegion(
+                left: Int,
+                top: Int,
+                right: Int,
+                bottom: Int,
+                inSampleSize: Int
+            ): IntArray? {
+                return adapter.decodeRegion(left, top, right, bottom, inSampleSize)
+            }
+        }
+    }
+
+    fun asRegionPixelSource(
+        source: TileRegionSource,
+        sourceLabel: String = &quot;TileRegionSource&quot;
+    ): RegionPixelSource {
+        return object : RegionPixelSource {
+            override val width: Int
+                get() = source.width
+
+            override val height: Int
+                get() = source.height
+
+            override val sourceLabel: String = sourceLabel
+
+            override fun decodeRegion(rect: TileRect, sampleSize: Int): TilePixelWindow? {
+                if (sampleSize &lt; 1) return null
+                val clipped = rect.clippedTo(source.width, source.height)
+                if (clipped.isEmpty) return null
+                val pixels = source.decodeRegion(
+                    left = clipped.left,
+                    top = clipped.top,
+                    right = clipped.right,
+                    bottom = clipped.bottom,
+                    inSampleSize = sampleSize
+                ) ?: return null
+
+                val expectedW = if (sampleSize == 1) clipped.width else ((clipped.width + sampleSize - 1) / sampleSize)
+                val expectedH = if (sampleSize == 1) clipped.height else ((clipped.height + sampleSize - 1) / sampleSize)
+                if (pixels.size != expectedW * expectedH) return null
+
+                return TilePixelWindow(
+                    rect = clipped,
+                    width = expectedW,
+                    height = expectedH,
+                    pixels = pixels,
+                    sampleSize = sampleSize
+                )
+            }
+        }
+    }
+
+    fun buildPlan(
+        width: Int,
+        height: Int,
+        config: ScanConfig = ScanConfig()
+    ): TilePlan {
+        return TilePlanner.buildPlan(width, height, config.toPlannerConfig())
+    }
+
+    fun runCoreLumaSmokeScan(
+        source: TileRegionSource,
+        config: ScanConfig = ScanConfig(),
+        cancellationToken: ForensicCancellationToken = ForensicCancellationToken()
+    ): ScanReport {
+        val regionSource = asRegionPixelSource(source, &quot;TiledPixelForensicScanner.TileRegionSource&quot;)
+        val report = BoundedTileRunner(cancellationToken).run(
+            source = regionSource,
+            config = config.toPlannerConfig(),
+            analyzer = CoreLumaStatisticsAnalyzer
+        )
+
+        return ScanReport(
+            width = report.imageWidth,
+            height = report.imageHeight,
+            tileCount = report.tileCount,
+            evaluatedPixels = report.coverage.evaluatedPixels,
+            skippedPixels = report.coverage.skippedPixels,
+            warnings = report.warnings,
+            weightedLumaMean = report.weightedMean(&quot;core_luma_mean&quot;),
+            weightedLumaVariance = report.weightedMean(&quot;core_luma_variance&quot;)
+        )
+    }
+}
+</code></pre>
+<hr/>
+<h2>File: <code>app/src/main/java/com/example/armyalfa/photodna/android/AndroidNativeTileSource.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.android
+
+import android.content.ContentResolver
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import com.example.armyalfa.photodna.tiles.IntArrayTileRegionSource
+import com.example.armyalfa.photodna.tiles.RegionPixelSource
+import com.example.armyalfa.photodna.tiles.TilePixelWindow
+import com.example.armyalfa.photodna.tiles.TileRect
+import com.example.armyalfa.photodna.tiles.TiledPixelForensicScanner
+import java.io.Closeable
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import kotlin.math.max
+
+/**
+ * Android bridge for native-resolution region decoding.
+ *
+ * Pure PHOTO DNA layers must not import android.*.
+ * This class is the boundary where ContentResolver/FileDescriptor/BitmapRegionDecoder are used.
+ */
+class AndroidNativeTileSource private constructor(
+    private val decoder: BitmapRegionDecoder,
+    private val closeables: List&lt;Closeable&gt;,
+    override val sourceLabel: String
+) : RegionPixelSource, Closeable {
+
+    private val decodeLock = Any()
+
+    override val width: Int = decoder.width
+    override val height: Int = decoder.height
+
+    init {
+        require(width &gt; 0) { &quot;decoder width must be &gt; 0, got $width&quot; }
+        require(height &gt; 0) { &quot;decoder height must be &gt; 0, got $height&quot; }
+    }
+
+    override fun decodeRegion(rect: TileRect, sampleSize: Int): TilePixelWindow? {
+        if (sampleSize &lt; 1) return null
+        if (width &lt;= 0 || height &lt;= 0) return null
+
+        val clipped = rect.clippedTo(width, height)
+        if (clipped.isEmpty) return null
+
+        val androidRect = Rect(clipped.left, clipped.top, clipped.right, clipped.bottom)
+        val safeSample = max(1, sampleSize)
+
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = safeSample
+            inMutable = false
+            inPremultiplied = false
+            inScaled = false
+            inDither = false
+        }
+
+        val bitmap = synchronized(decodeLock) {
+            if (decoder.isRecycled) return@synchronized null
+            decoder.decodeRegion(androidRect, options)
+        } ?: return null
+
+        try {
+            val outW = bitmap.width
+            val outH = bitmap.height
+            if (outW &lt;= 0 || outH &lt;= 0) return null
+            val count = outW.toLong() * outH.toLong()
+            if (count &gt; Int.MAX_VALUE.toLong()) return null
+
+            val pixels = IntArray(count.toInt())
+            bitmap.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+
+            return TilePixelWindow(
+                rect = clipped,
+                width = outW,
+                height = outH,
+                pixels = pixels,
+                sampleSize = safeSample
+            )
+        } finally {
+            if (!bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    fun asLegacyTileRegionSource(): TiledPixelForensicScanner.TileRegionSource {
+        val self = this
+        return object : TiledPixelForensicScanner.TileRegionSource {
+            override val width: Int
+                get() = self.width
+
+            override val height: Int
+                get() = self.height
+
+            override fun decodeRegion(
+                left: Int,
+                top: Int,
+                right: Int,
+                bottom: Int,
+                inSampleSize: Int
+            ): IntArray? {
+                if (right &lt;= left || bottom &lt;= top) return null
+                val rect = TileRect(left, top, right, bottom).clippedTo(self.width, self.height)
+                if (rect.isEmpty) return null
+                return self.decodeRegion(rect, inSampleSize)?.pixels
+            }
+        }
+    }
+
+    fun asIntArrayTileRegionSource(): IntArrayTileRegionSource {
+        val self = this
+        return object : IntArrayTileRegionSource {
+            override val width: Int
+                get() = self.width
+
+            override val height: Int
+                get() = self.height
+
+            override fun decodeRegion(
+                left: Int,
+                top: Int,
+                right: Int,
+                bottom: Int,
+                inSampleSize: Int
+            ): IntArray? {
+                if (right &lt;= left || bottom &lt;= top) return null
+                val rect = TileRect(left, top, right, bottom).clippedTo(self.width, self.height)
+                if (rect.isEmpty) return null
+                return self.decodeRegion(rect, inSampleSize)?.pixels
+            }
+        }
+    }
+
+    override fun close() {
+        synchronized(decodeLock) {
+            if (!decoder.isRecycled) {
+                decoder.recycle()
+            }
+        }
+        closeables.asReversed().forEach { closeable -&gt;
+            try {
+                closeable.close()
+            } catch (_: IOException) {
+                // Closing a best-effort descriptor must not corrupt already produced evidence.
+            }
+        }
+    }
+
+    companion object {
+        @Throws(IOException::class)
+        fun fromUri(
+            context: Context,
+            uri: Uri,
+            sourceLabel: String = uri.toString()
+        ): AndroidNativeTileSource {
+            val resolver: ContentResolver = context.contentResolver
+            val pfd: ParcelFileDescriptor = resolver.openFileDescriptor(uri, &quot;r&quot;)
+                ?: throw IOException(&quot;Unable to open image Uri for region decoding: $uri&quot;)
+
+            val decoder = try {
+                BitmapRegionDecoder.newInstance(pfd.fileDescriptor, false)
+            } catch (t: Throwable) {
+                try {
+                    pfd.close()
+                } catch (_: IOException) {
+                }
+                when (t) {
+                    is IOException -&gt; throw t
+                    else -&gt; throw IOException(&quot;BitmapRegionDecoder failed for Uri: $uri&quot;, t)
+                }
+            }
+
+            return AndroidNativeTileSource(
+                decoder = decoder,
+                closeables = listOf(pfd),
+                sourceLabel = sourceLabel
+            )
+        }
+
+        @Throws(IOException::class)
+        fun fromFile(
+            file: File,
+            sourceLabel: String = file.absolutePath
+        ): AndroidNativeTileSource {
+            require(file.isFile) { &quot;file is not a regular file: ${file.absolutePath}&quot; }
+            val stream = FileInputStream(file)
+            val decoder = try {
+                BitmapRegionDecoder.newInstance(stream.fd, false)
+            } catch (t: Throwable) {
+                try {
+                    stream.close()
+                } catch (_: IOException) {
+                }
+                when (t) {
+                    is IOException -&gt; throw t
+                    else -&gt; throw IOException(&quot;BitmapRegionDecoder failed for file: ${file.absolutePath}&quot;, t)
+                }
+            }
+
+            return AndroidNativeTileSource(
+                decoder = decoder,
+                closeables = listOf(stream),
+                sourceLabel = sourceLabel
+            )
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h1>Pure-JVM Test Files</h1>
+<h2>File: <code>app/src/test/java/com/example/armyalfa/photodna/tiles/TilePlannerTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.tiles
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TilePlannerTest {
+
+    @Test
+    fun planCoversEveryPixelExactlyOnceForLargePhoto() {
+        val plan = TilePlanner.buildPlan(
+            imageWidth = 4608,
+            imageHeight = 3456,
+            config = TilePlannerConfig(
+                coreSizePx = 512,
+                haloPx = 16,
+                maxDecodedPixelsPerTile = 600_000,
+                requireEightPixelAlignment = true
+            )
+        )
+
+        assertEquals(4608L * 3456L, plan.expectedCorePixelCount)
+        assertEquals(plan.imageAreaLong, plan.expectedCorePixelCount)
+        assertTrue(plan.tiles.isNotEmpty())
+        assertTrue(plan.maxDecodedPixelCount &lt;= 600_000L)
+
+        val full = TileRect.fromSize(4608, 3456)
+        for (tile in plan.tiles) {
+            assertTrue(full.containsRect(tile.coreRect))
+            assertTrue(full.containsRect(tile.decodeRect))
+            assertTrue(tile.decodeRect.containsRect(tile.coreRect))
+            assertFalse(tile.coreRect.isEmpty)
+            assertFalse(tile.decodeRect.isEmpty)
+        }
+    }
+
+    @Test
+    fun edgeTilesAreClippedButStillOwned() {
+        val plan = TilePlanner.buildPlan(
+            imageWidth = 1254,
+            imageHeight = 1254,
+            config = TilePlannerConfig(
+                coreSizePx = 512,
+                haloPx = 24,
+                maxDecodedPixelsPerTile = 700_000,
+                requireEightPixelAlignment = true
+            )
+        )
+
+        val bottomRight = plan.tiles.maxBy { it.tileId }
+        assertEquals(1024, bottomRight.coreRect.left)
+        assertEquals(1024, bottomRight.coreRect.top)
+        assertEquals(1254, bottomRight.coreRect.right)
+        assertEquals(1254, bottomRight.coreRect.bottom)
+
+        assertEquals(1000, bottomRight.decodeRect.left)
+        assertEquals(1000, bottomRight.decodeRect.top)
+        assertEquals(1254, bottomRight.decodeRect.right)
+        assertEquals(1254, bottomRight.decodeRect.bottom)
+    }
+
+    @Test
+    fun memoryBudgetConfigProducesValidPlan() {
+        val config = TilePlannerConfig.fromMemoryBudget(
+            memoryBudgetBytes = 16L * 1024L * 1024L,
+            haloPx = 16,
+            scratchMultiplier = 6.0,
+            requireEightPixelAlignment = true,
+            minCore = 128,
+            maxCore = 1024
+        )
+
+        assertTrue(config.coreSizePx &gt;= 128)
+        assertEquals(0, config.coreSizePx % 8)
+
+        val plan = TilePlanner.buildPlan(8000, 6000, config)
+        assertEquals(48_000_000L, plan.expectedCorePixelCount)
+        assertTrue(plan.maxDecodedPixelCount &lt;= config.maxDecodedPixelsPerTile.toLong())
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsImpossibleTileBudget() {
+        TilePlannerConfig(
+            coreSizePx = 512,
+            haloPx = 64,
+            maxDecodedPixelsPerTile = 100_000,
+            requireEightPixelAlignment = true
+        )
+    }
+
+    @Test
+    fun coverageLedgerSeparatesEvaluatedAndSkipped() {
+        val plan = TilePlanner.buildPlan(
+            imageWidth = 100,
+            imageHeight = 60,
+            config = TilePlannerConfig(
+                coreSizePx = 40,
+                haloPx = 4,
+                maxDecodedPixelsPerTile = 4096,
+                requireEightPixelAlignment = true
+            )
+        )
+
+        val ledger = TileCoverageLedger(plan.expectedCorePixelCount)
+        for (tile in plan.tiles) {
+            if (tile.tileId == 0) {
+                ledger.markSkipped(tile, TileCoverageState.SKIPPED_DECODE_FAILED, &quot;synthetic failure&quot;)
+            } else {
+                ledger.markEvaluated(tile)
+            }
+        }
+
+        val summary = ledger.summary()
+        assertTrue(summary.complete)
+        assertEquals(plan.expectedCorePixelCount, summary.evaluatedPixels + summary.skippedPixels)
+        assertTrue(summary.skippedPixels &gt; 0L)
+        assertTrue(summary.evaluatedPixels &gt; 0L)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun ledgerRejectsDuplicateTileRecord() {
+        val plan = TilePlanner.buildPlan(
+            imageWidth = 64,
+            imageHeight = 64,
+            config = TilePlannerConfig(
+                coreSizePx = 64,
+                haloPx = 0,
+                maxDecodedPixelsPerTile = 4096,
+                requireEightPixelAlignment = true
+            )
+        )
+        val tile = plan.tiles.first()
+        val ledger = TileCoverageLedger(plan.expectedCorePixelCount)
+        ledger.markEvaluated(tile)
+        ledger.markEvaluated(tile)
+    }
+}
+</code></pre>
+<hr/>
+<h2>File: <code>app/src/test/java/com/example/armyalfa/photodna/tiles/TileExecutionTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.tiles
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TileExecutionTest {
+
+    private class SyntheticRegionPixelSource(
+        override val width: Int,
+        override val height: Int
+    ) : RegionPixelSource {
+        override val sourceLabel: String = &quot;synthetic-gradient&quot;
+
+        override fun decodeRegion(rect: TileRect, sampleSize: Int): TilePixelWindow? {
+            if (sampleSize != 1) return null
+            val clipped = rect.clippedTo(width, height)
+            if (clipped.isEmpty) return null
+
+            val pixels = IntArray(clipped.width * clipped.height)
+            var i = 0
+            for (y in clipped.top until clipped.bottom) {
+                for (x in clipped.left until clipped.right) {
+                    val v = ((x * 3 + y * 5) and 0xFF)
+                    pixels[i++] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                }
+            }
+
+            return TilePixelWindow(
+                rect = clipped,
+                width = clipped.width,
+                height = clipped.height,
+                pixels = pixels,
+                sampleSize = 1
+            )
+        }
+    }
+
+    @Test
+    fun runnerEvaluatesAllCorePixels() {
+        val source = SyntheticRegionPixelSource(width = 321, height = 257)
+        val config = TilePlannerConfig(
+            coreSizePx = 64,
+            haloPx = 8,
+            maxDecodedPixelsPerTile = 10_000,
+            requireEightPixelAlignment = true
+        )
+
+        val report = BoundedTileRunner().run(
+            source = source,
+            config = config,
+            analyzer = CoreLumaStatisticsAnalyzer
+        )
+
+        assertEquals(321, report.imageWidth)
+        assertEquals(257, report.imageHeight)
+        assertTrue(report.coverage.complete)
+        assertEquals(321L * 257L, report.coverage.evaluatedPixels)
+        assertEquals(0L, report.coverage.skippedPixels)
+        assertTrue(report.perTileMetrics.isNotEmpty())
+        assertNotNull(report.weightedMean(&quot;core_luma_mean&quot;))
+        assertNotNull(report.weightedMean(&quot;core_luma_variance&quot;))
+    }
+
+    @Test
+    fun analyzerUsesCorePixelsOnlyNotHalo() {
+        val width = 96
+        val height = 64
+        val source = object : RegionPixelSource {
+            override val width: Int = width
+            override val height: Int = height
+            override val sourceLabel: String = &quot;halo-sentinel&quot;
+
+            override fun decodeRegion(rect: TileRect, sampleSize: Int): TilePixelWindow? {
+                if (sampleSize != 1) return null
+                val pixels = IntArray(rect.width * rect.height)
+                var i = 0
+                for (y in rect.top until rect.bottom) {
+                    for (x in rect.left until rect.right) {
+                        val inFirstCore = x in 0 until 32 &amp;&amp; y in 0 until 32
+                        val value = if (inFirstCore) 10 else 250
+                        pixels[i++] = (0xFF shl 24) or (value shl 16) or (value shl 8) or value
+                    }
+                }
+                return TilePixelWindow(rect, rect.width, rect.height, pixels, 1)
+            }
+        }
+
+        val plan = TilePlanner.buildPlan(
+            imageWidth = width,
+            imageHeight = height,
+            config = TilePlannerConfig(
+                coreSizePx = 32,
+                haloPx = 8,
+                maxDecodedPixelsPerTile = 4096,
+                requireEightPixelAlignment = true
+            )
+        )
+
+        val firstTileOnlyAnalyzer = TileAnalyzer { context -&gt;
+            if (context.tile.tileId == 0) {
+                CoreLumaStatisticsAnalyzer.analyze(context)
+            } else {
+                TileAnalyzerResult.fullTile(context.tile, mapOf(&quot;core_luma_mean&quot; to 250.0))
+            }
+        }
+
+        val report = BoundedTileRunner().run(source, plan, firstTileOnlyAnalyzer)
+        val firstTileMean = report.perTileMetrics.first { it.tileId == 0 }.metrics[&quot;core_luma_mean&quot;]
+
+        assertEquals(10.0, firstTileMean ?: -1.0, 0.000001)
+        assertTrue(report.coverage.complete)
+    }
+
+    @Test
+    fun legacyAdapterReturnsExactIntArray() {
+        val source = SyntheticRegionPixelSource(width = 80, height = 50)
+        val legacy = TiledPixelForensicScanner.fromRegionPixelSource(source)
+
+        val pixels = legacy.decodeRegion(10, 5, 30, 25, 1)
+        assertNotNull(pixels)
+        assertEquals(20 * 20, pixels!!.size)
+    }
+
+    @Test
+    fun scannerSmokeScanProducesReport() {
+        val source = SyntheticRegionPixelSource(width = 128, height = 96)
+        val legacy = TiledPixelForensicScanner.fromRegionPixelSource(source)
+
+        val report = TiledPixelForensicScanner.runCoreLumaSmokeScan(
+            source = legacy,
+            config = TiledPixelForensicScanner.ScanConfig(
+                coreSizePx = 64,
+                haloPx = 4,
+                maxDecodedPixelsPerTile = 6000,
+                requireEightPixelAlignment = true
+            )
+        )
+
+        assertEquals(128, report.width)
+        assertEquals(96, report.height)
+        assertEquals(128L * 96L, report.evaluatedPixels)
+        assertEquals(0L, report.skippedPixels)
+        assertTrue(report.tileCount &gt; 0)
+        assertNotNull(report.weightedLumaMean)
+    }
+
+    @Test(expected = ForensicCancellationException::class)
+    fun cancellationFailsClosed() {
+        val source = SyntheticRegionPixelSource(width = 256, height = 256)
+        val token = ForensicCancellationToken()
+        val analyzer = TileAnalyzer { context -&gt;
+            if (context.tile.tileId == 1) {
+                token.cancel()
+            }
+            token.throwIfCancelled()
+            TileAnalyzerResult.fullTile(context.tile)
+        }
+
+        BoundedTileRunner(token).run(
+            source = source,
+            config = TilePlannerConfig(
+                coreSizePx = 64,
+                haloPx = 4,
+                maxDecodedPixelsPerTile = 6000,
+                requireEightPixelAlignment = true
+            ),
+            analyzer = analyzer
+        )
+    }
+
+    @Test
+    fun safeNeighborhoodRectShrinksCoreByRadiusAtImageEdges() {
+        val source = SyntheticRegionPixelSource(width = 64, height = 64)
+        val plan = TilePlanner.buildPlan(
+            imageWidth = 64,
+            imageHeight = 64,
+            config = TilePlannerConfig(
+                coreSizePx = 64,
+                haloPx = 0,
+                maxDecodedPixelsPerTile = 4096,
+                requireEightPixelAlignment = true
+            )
+        )
+        val tile = plan.tiles.first()
+        val window = source.decodeRegion(tile.decodeRect, 1)!!
+        val context = TileAnalyzerContext(plan, tile, window)
+
+        val safe = context.safeNeighborhoodRect(radius = 2)
+        assertEquals(TileRect(2, 2, 62, 62), safe)
+    }
+}
+</code></pre>
+<hr/>
+<h1>Android Usage Example</h1>
+<p>This example is not a test file. It shows how the bridge is intended to be called from a ViewModel, repository, or worker.</p>
+<pre><code class="language-kotlin">import android.content.Context
+import android.net.Uri
+import com.example.armyalfa.photodna.android.AndroidNativeTileSource
+import com.example.armyalfa.photodna.tiles.BoundedTileRunner
+import com.example.armyalfa.photodna.tiles.CoreLumaStatisticsAnalyzer
+import com.example.armyalfa.photodna.tiles.TilePlannerConfig
+
+fun runNativeSmokeScan(context: Context, uri: Uri) {
+    AndroidNativeTileSource.fromUri(context, uri).use { source -&gt;
+        val config = TilePlannerConfig.fromMemoryBudget(
+            memoryBudgetBytes = 24L * 1024L * 1024L,
+            haloPx = 16,
+            scratchMultiplier = 6.0,
+            requireEightPixelAlignment = true,
+            minCore = 128,
+            maxCore = 768
+        )
+
+        val report = BoundedTileRunner().run(
+            source = source,
+            config = config,
+            analyzer = CoreLumaStatisticsAnalyzer
+        )
+
+        check(report.coverage.complete)
+    }
+}
+</code></pre>
+<hr/>
+<h1>What This Fixes</h1>
+<table><thead><tr><th>Previous risk</th><th>Fix in this part</th></tr></thead><tbody><tr><td>48 MP image decoded as one bitmap</td><td>Region-only decode</td></tr><tr><td>Memory grows with whole image</td><td>Memory grows with tile size</td></tr><tr><td>Halo pixels double-counted</td><td>Core ownership rule</td></tr><tr><td>Missing coverage accounting</td><td><code>TileCoverageLedger</code></td></tr><tr><td>Cancellation can look like success</td><td>cancellation throws <code>ForensicCancellationException</code></td></tr><tr><td>Decode failure hidden as zero evidence</td><td>distinct <code>SKIPPED_DECODE_FAILED</code> state</td></tr><tr><td>Engines depend directly on Android</td><td>pure <code>RegionPixelSource</code> contract</td></tr><tr><td>Older code expects <code>decodeRegion(...): IntArray?</code></td><td>compatibility facade included</td></tr></tbody></table>
+<hr/>
+<h1>PART 6A COMPLETE</h1>
+<p>Next implementation part is <strong>PART 6B — Case Store, Immutable Evidence Hash Chain, Original/Derivative Separation, Deterministic JSON/CSV Export Contracts</strong>.</p></div></body></html>

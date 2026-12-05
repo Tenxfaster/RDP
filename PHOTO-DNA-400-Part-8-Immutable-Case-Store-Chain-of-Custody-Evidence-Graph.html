@@ -1,0 +1,3214 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PHOTO DNA 4.0.0 — Part 8</h1>
+<h2>§143–§160 · Immutable Case Store, Chain of Custody and Evidence Graph</h2>
+<p><strong>Status:</strong> complete, zero-placeholder, zero-TODO Kotlin. Eight pure-JVM files (no <code>android.*</code>), one Android Keystore adapter, six JUnit 4 test classes. Package root <code>com.example.armyalfa.photodna</code>.</p>
+<p>This part closes the remaining non-P0 defects: <strong>D09</strong> (no immutable original, analysis could run on a mutated copy), <strong>D17</strong> (no audit trail, actions unrecoverable), <strong>D19</strong> (evidence labels not propagated through derivation, a weak input could feed a strong conclusion) and <strong>D21</strong> (report export not reproducible, two exports of the same case differed byte-for-byte).</p>
+<hr/>
+<h2>§143 — The problem Part 8 solves</h2>
+<h3>143.1 What the first seven parts still could not answer</h3>
+<p>After Parts 1–7 the app can parse a container, decode at native 1:1 inside a memory ceiling, run 49 engines, fuse them behind a coverage gate, and cryptographically verify a C2PA manifest. A reviewer can still ask four questions that none of that answers:</p>
+<ol>
+<li><strong>&quot;Are these the bytes you were given?&quot;</strong> Nothing stopped the file being replaced between ingest and analysis. An analysis of the wrong bytes is worse than no analysis, because it looks authoritative.</li>
+<li><strong>&quot;What happened to this case, in what order, and did anyone edit the record?&quot;</strong> A log that can be rewritten is not a log.</li>
+<li><strong>&quot;This conclusion rests on a measurement that rests on a parsed EXIF field the camera wrote. Why is the conclusion labelled stronger than the field?&quot;</strong> Without propagation, a <code>DIRECTLY_CALCULATED</code> noise statistic computed from a <code>DECLARED_METADATA</code> ISO value silently launders a weak input into a strong output.</li>
+<li><strong>&quot;Export it twice and show me the two files are identical.&quot;</strong> If the export embeds a timestamp, a hash-map iteration order or a locale-formatted float, it is not reproducible, and a hash over it proves nothing.</li>
+</ol>
+<p>Part 8 answers all four with mechanisms, not promises.</p>
+<h3>143.2 The four mechanisms</h3>
+<table><thead><tr><th>Mechanism</th><th>Guarantee</th><th>Failure mode it removes</th></tr></thead><tbody><tr><td>Content-addressed write-once store</td><td>The analysed bytes are the ingested bytes, proven by digest on every read</td><td>Silent substitution or partial-write corruption</td></tr><tr><td>Hash-linked append-only ledger</td><td>Any edit to any past entry invalidates every later entry</td><td>Retroactive log editing</td></tr><tr><td>Evidence DAG with label propagation</td><td>No node&#x27;s effective label exceeds the weakest label it derives from</td><td>Evidence laundering</td></tr><tr><td>Canonical JSON + bundle digest</td><td>Byte-identical export for identical input, with one digest covering everything</td><td>Unreproducible, unverifiable reports</td></tr></tbody></table>
+<h3>143.3 The two digests, and why both</h3>
+<p>Every stored object carries SHA-256 <strong>and</strong> SHA-512, computed in one pass. SHA-256 is the working identifier (shorter, what the examiner reads aloud); SHA-512 is the corroborating digest. Computing both costs one extra pass over the same buffered chunk in memory, roughly 1.3× the time of SHA-256 alone on a 12 MB JPEG, which is a few tens of milliseconds. The benefit is that a dispute about one hash function does not invalidate the custody record. They are computed from the same byte stream in the same loop, so they cannot disagree about <em>which</em> bytes were hashed.</p>
+<h3>143.4 Signing posture</h3>
+<p>The case manifest is signed with a device-bound Android Keystore key where one is available. This proves the manifest was created by this installation on this device; it does not prove anything about the photograph, and the report says exactly that. When no Keystore key is available (emulator, provisioning failure, unit tests), the manifest records <code>SignatureState.UNSIGNED</code> and the exporter prints it. <strong>An unsigned manifest is never rendered as signed.</strong> That distinction is the whole point of the state being explicit rather than a nullable field.</p>
+<hr/>
+<h2>§144 — File manifest for Part 8</h2>
+<table><thead><tr><th>#</th><th>Path under <code>app/src/main/java/com/example/armyalfa/photodna/</code></th><th><code>android.*</code></th></tr></thead><tbody><tr><td>1</td><td><code>case/CaseContracts.kt</code></td><td>no</td></tr><tr><td>2</td><td><code>case/ContentDigest.kt</code></td><td>no</td></tr><tr><td>3</td><td><code>case/CaseStore.kt</code></td><td>no</td></tr><tr><td>4</td><td><code>custody/ChainOfCustodyLedger.kt</code></td><td>no</td></tr><tr><td>5</td><td><code>evidence/EvidenceGraph.kt</code></td><td>no</td></tr><tr><td>6</td><td><code>export/DeterministicJson.kt</code></td><td>no</td></tr><tr><td>7</td><td><code>export/CaseBundleExporter.kt</code></td><td>no</td></tr><tr><td>8</td><td><code>platform/AndroidKeystoreSigner.kt</code></td><td><strong>yes</strong></td></tr></tbody></table>
+<table><thead><tr><th>#</th><th>Path under <code>app/src/test/java/com/example/armyalfa/photodna/</code></th></tr></thead><tbody><tr><td>9</td><td><code>case/ContentDigestTest.kt</code></td></tr><tr><td>10</td><td><code>case/CaseStoreTest.kt</code></td></tr><tr><td>11</td><td><code>custody/ChainOfCustodyLedgerTest.kt</code></td></tr><tr><td>12</td><td><code>evidence/EvidenceGraphTest.kt</code></td></tr><tr><td>13</td><td><code>export/DeterministicJsonTest.kt</code></td></tr><tr><td>14</td><td><code>export/CaseBundleExporterTest.kt</code></td></tr></tbody></table>
+<hr/>
+<h2>§145 — <code>case/CaseContracts.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.case
+
+/**
+ * Contracts for the immutable case store. Pure JVM: no android.*, no I/O, no clocks.
+ *
+ * Every type here is immutable and value-comparable so that two independently
+ * constructed records of the same case are provably equal.
+ */
+
+/**
+ * Evidence strength ladder. Mirrors the Part 1 contract and the Part 5 identifier
+ * trust ceilings; re-declared here so the case/evidence layer has no upward dependency
+ * on the engine layer.
+ *
+ * [rank] is the ONLY ordering authority. Never compare by enum ordinal elsewhere:
+ * inserting a new state would silently change every comparison in the program.
+ */
+enum class EvidenceLabel(val rank: Int, val wireName: String) {
+    /** The measurement did not run. Carries no information in either direction. */
+    NOT_EXECUTED(0, &quot;NOT_EXECUTED&quot;),
+
+    /** Present in the file but asserted by an untrusted writer (EXIF, XMP, IPTC). */
+    DECLARED_METADATA(1, &quot;DECLARED_METADATA&quot;),
+
+    /** Read directly out of the byte stream by our own parser (markers, ICC, carved data). */
+    DIRECTLY_EXTRACTED(2, &quot;DIRECTLY_EXTRACTED&quot;),
+
+    /** Computed by our own DSP from native-resolution pixels. */
+    DIRECTLY_CALCULATED(3, &quot;DIRECTLY_CALCULATED&quot;),
+
+    /** Verified against a signature chaining to a trusted anchor. */
+    CRYPTOGRAPHICALLY_VERIFIED(4, &quot;CRYPTOGRAPHICALLY_VERIFIED&quot;);
+
+    fun atMost(ceiling: EvidenceLabel): EvidenceLabel =
+        if (this.rank &lt;= ceiling.rank) this else ceiling
+
+    companion object {
+        fun weakest(a: EvidenceLabel, b: EvidenceLabel): EvidenceLabel =
+            if (a.rank &lt;= b.rank) a else b
+
+        fun fromWireName(name: String): EvidenceLabel? =
+            values().firstOrNull { it.wireName == name }
+    }
+}
+
+/** Dual digest over one byte sequence. Both digests cover exactly the same bytes. */
+data class ContentDigests(
+    val sha256Hex: String,
+    val sha512Hex: String,
+    val lengthBytes: Long
+) {
+    init {
+        require(sha256Hex.length == 64) { &quot;sha256Hex must be 64 hex chars, was ${sha256Hex.length}&quot; }
+        require(sha512Hex.length == 128) { &quot;sha512Hex must be 128 hex chars, was ${sha512Hex.length}&quot; }
+        require(lengthBytes &gt;= 0L) { &quot;lengthBytes must be non-negative, was $lengthBytes&quot; }
+    }
+
+    /** Short form used in UI and spoken aloud: first 16 hex chars of SHA-256, grouped. */
+    fun shortId(): String = sha256Hex.substring(0, 16).chunked(4).joinToString(&quot;-&quot;)
+
+    fun matches(other: ContentDigests): Boolean =
+        lengthBytes == other.lengthBytes &amp;&amp;
+            ContentDigest.constantTimeEqualsHex(sha256Hex, other.sha256Hex) &amp;&amp;
+            ContentDigest.constantTimeEqualsHex(sha512Hex, other.sha512Hex)
+}
+
+/** Stable identifier for a case. Derived from the original object&#x27;s SHA-256, never random. */
+data class CaseId(val value: String) {
+    init {
+        require(value.length in 8..64) { &quot;CaseId length out of range: ${value.length}&quot; }
+        require(value.all { it in &#x27;0&#x27;..&#x27;9&#x27; || it in &#x27;a&#x27;..&#x27;f&#x27; }) {
+            &quot;CaseId must be lowercase hex, was &#x27;$value&#x27;&quot;
+        }
+    }
+
+    override fun toString(): String = value
+
+    companion object {
+        const val LENGTH: Int = 32
+
+        fun fromDigests(digests: ContentDigests): CaseId =
+            CaseId(digests.sha256Hex.substring(0, LENGTH))
+    }
+}
+
+/** Whether the case manifest carries a device-bound signature, and from which key. */
+sealed class SignatureState {
+    /** No signing key was available. The manifest is a record, not an attestation. */
+    object Unsigned : SignatureState()
+
+    /** Signed by a device-bound key. [keyLabel] identifies the key, not the user. */
+    data class Signed(
+        val keyLabel: String,
+        val algorithm: String,
+        val signatureHex: String,
+        val publicKeyDerHex: String?
+    ) : SignatureState()
+
+    /** A signature is present but did not verify against the recorded public key. */
+    data class Broken(val keyLabel: String, val reason: String) : SignatureState()
+
+    val isSigned: Boolean get() = this is Signed
+}
+
+/**
+ * The immutable record of one ingested original.
+ *
+ * [storedAtUtcMillis] is the only non-deterministic field, which is why it is excluded
+ * from [canonicalSigningPayload] ordering concerns: it is included in the signature
+ * (it is part of the record) but the exporter never reorders on it.
+ */
+data class CaseManifest(
+    val caseId: CaseId,
+    val schemaVersion: Int,
+    val originalDigests: ContentDigests,
+    val declaredFileName: String,
+    val declaredMimeType: String,
+    val objectRelativePath: String,
+    val ingestedAtUtcMillis: Long,
+    val analyzerVersion: String,
+    val signature: SignatureState
+) {
+    init {
+        require(schemaVersion &gt;= 1) { &quot;schemaVersion must be &gt;= 1&quot; }
+        require(ingestedAtUtcMillis &gt; 0L) { &quot;ingestedAtUtcMillis must be positive&quot; }
+        require(objectRelativePath.isNotBlank()) { &quot;objectRelativePath must not be blank&quot; }
+    }
+
+    companion object {
+        const val SCHEMA_VERSION: Int = 1
+    }
+}
+
+/** Why a case store operation failed. Every state is distinct and actionable. */
+enum class CaseStoreFailure {
+    SOURCE_UNREADABLE,
+    OBJECT_ALREADY_EXISTS,
+    WRITE_FAILED,
+    DIGEST_MISMATCH_AFTER_WRITE,
+    MANIFEST_MISSING,
+    MANIFEST_MALFORMED,
+    INTEGRITY_VIOLATION,
+    DIRECTORY_UNUSABLE,
+    EMPTY_SOURCE
+}
+
+sealed class CaseStoreResult&lt;out T&gt; {
+    data class Ok&lt;T&gt;(val value: T) : CaseStoreResult&lt;T&gt;()
+    data class Failed(val failure: CaseStoreFailure, val detail: String) : CaseStoreResult&lt;Nothing&gt;()
+
+    fun valueOrNull(): T? = (this as? Ok)?.value
+    val isOk: Boolean get() = this is Ok
+}
+
+/**
+ * Thrown only when a stored object&#x27;s bytes no longer match its recorded digest.
+ * This is never caught and converted into a soft result: a corrupted or substituted
+ * original invalidates every downstream conclusion, so it must stop the pipeline.
+ */
+class IntegrityViolationException(
+    val caseId: CaseId,
+    val expected: ContentDigests,
+    val actual: ContentDigests
+) : RuntimeException(
+    &quot;Integrity violation for case ${caseId.value}: &quot; +
+        &quot;expected sha256=${expected.sha256Hex} len=${expected.lengthBytes}, &quot; +
+        &quot;found sha256=${actual.sha256Hex} len=${actual.lengthBytes}&quot;
+)
+
+/** Abstraction over a device-bound signer so the pure layer never touches Keystore. */
+interface CaseSigner {
+    val keyLabel: String
+    val algorithm: String
+    fun sign(payload: ByteArray): ByteArray?
+    fun publicKeyDer(): ByteArray?
+    fun verify(payload: ByteArray, signature: ByteArray): Boolean
+}
+
+/** Used on devices or test runs where no key is available. Always honest about it. */
+object UnsignedCaseSigner : CaseSigner {
+    override val keyLabel: String = &quot;none&quot;
+    override val algorithm: String = &quot;none&quot;
+    override fun sign(payload: ByteArray): ByteArray? = null
+    override fun publicKeyDer(): ByteArray? = null
+    override fun verify(payload: ByteArray, signature: ByteArray): Boolean = false
+}
+</code></pre>
+<hr/>
+<h2>§146 — <code>case/ContentDigest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.case
+
+import java.io.InputStream
+import java.security.MessageDigest
+
+/**
+ * Dual SHA-256 / SHA-512 digest over a single pass of the same byte stream.
+ *
+ * Both digests are fed from the identical chunk in the identical loop, so they can
+ * never disagree about which bytes were covered. This matters: computing them in two
+ * separate passes over a file that changed between passes would produce a pair of
+ * digests describing two different objects, with nothing in the record to reveal it.
+ */
+object ContentDigest {
+
+    const val CHUNK_BYTES: Int = 64 * 1024
+
+    private val HEX: CharArray = &quot;0123456789abcdef&quot;.toCharArray()
+
+    fun toHex(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        var i = 0
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            out[i++] = HEX[v ushr 4]
+            out[i++] = HEX[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    fun fromHex(hex: String): ByteArray {
+        require(hex.length % 2 == 0) { &quot;hex length must be even, was ${hex.length}&quot; }
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            val hi = Character.digit(hex[i * 2], 16)
+            val lo = Character.digit(hex[i * 2 + 1], 16)
+            require(hi &gt;= 0 &amp;&amp; lo &gt;= 0) { &quot;invalid hex character at index ${i * 2}&quot; }
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
+
+    /**
+     * Length-independent, content constant-time comparison for hex digests.
+     * Prevents a timing oracle on digest comparison. Cheap: digests are short.
+     */
+    fun constantTimeEqualsHex(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        var diff = 0
+        for (i in a.indices) diff = diff or (a[i].code xor b[i].code)
+        return diff == 0
+    }
+
+    fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {
+        if (a.size != b.size) return false
+        var diff = 0
+        for (i in a.indices) diff = diff or (a[i].toInt() xor b[i].toInt())
+        return diff == 0
+    }
+
+    fun ofBytes(data: ByteArray): ContentDigests {
+        val sha256 = MessageDigest.getInstance(&quot;SHA-256&quot;)
+        val sha512 = MessageDigest.getInstance(&quot;SHA-512&quot;)
+        sha256.update(data)
+        sha512.update(data)
+        return ContentDigests(
+            sha256Hex = toHex(sha256.digest()),
+            sha512Hex = toHex(sha512.digest()),
+            lengthBytes = data.size.toLong()
+        )
+    }
+
+    /**
+     * Streams [input] once, updating both digests and optionally copying the bytes
+     * into [sink]. Returns the digests plus the number of bytes consumed.
+     * The caller owns closing [input] and [sink].
+     */
+    fun ofStream(input: InputStream, sink: java.io.OutputStream? = null): ContentDigests {
+        val sha256 = MessageDigest.getInstance(&quot;SHA-256&quot;)
+        val sha512 = MessageDigest.getInstance(&quot;SHA-512&quot;)
+        val buf = ByteArray(CHUNK_BYTES)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n &lt; 0) break
+            if (n == 0) continue
+            sha256.update(buf, 0, n)
+            sha512.update(buf, 0, n)
+            sink?.write(buf, 0, n)
+            total += n.toLong()
+        }
+        sink?.flush()
+        return ContentDigests(
+            sha256Hex = toHex(sha256.digest()),
+            sha512Hex = toHex(sha512.digest()),
+            lengthBytes = total
+        )
+    }
+
+    fun ofFile(file: java.io.File): ContentDigests =
+        java.io.FileInputStream(file).use { ofStream(it, null) }
+
+    /** SHA-256 only, for the ledger links and the bundle digest. */
+    fun sha256Hex(data: ByteArray): String =
+        toHex(MessageDigest.getInstance(&quot;SHA-256&quot;).digest(data))
+
+    /** 32 zero bytes, the genesis predecessor hash of a custody ledger. */
+    fun zeroSha256Hex(): String = &quot;0&quot;.repeat(64)
+}
+</code></pre>
+<hr/>
+<h2>§147 — <code>case/CaseStore.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.case
+
+import com.example.armyalfa.photodna.export.DeterministicJson
+import com.example.armyalfa.photodna.export.JsonValue
+import java.io.File
+import java.io.InputStream
+
+/**
+ * Write-once, content-addressed store for ingested originals.
+ *
+ * Layout under [rootDir]:
+ *
+ *   objects/&lt;first2&gt;/&lt;sha256hex&gt;.bin     the original bytes, never modified after write
+ *   cases/&lt;caseId&gt;/manifest.json         canonical JSON manifest, written once
+ *   cases/&lt;caseId&gt;/custody.jsonl         append-only ledger (see ChainOfCustodyLedger)
+ *
+ * Write protocol (the order is the guarantee):
+ *   1. stream source -&gt; temp file in objects/, computing both digests in the same pass
+ *   2. re-read the temp file and recompute both digests  (catches a lying filesystem,
+ *      a truncated write, or a source that changed mid-stream)
+ *   3. only if both digest sets agree, atomically rename temp -&gt; final path
+ *   4. if the final path already exists, verify it instead of overwriting; identical
+ *      content is a no-op success, different content is OBJECT_ALREADY_EXISTS
+ *   5. mark the object file read-only
+ *
+ * Step 2 is not paranoia. A source InputStream backed by a content provider can return
+ * different bytes on a second read if the underlying file is being written concurrently;
+ * without step 2 the store would record a digest of bytes it did not keep.
+ */
+class CaseStore(private val rootDir: File) {
+
+    private val objectsDir = File(rootDir, &quot;objects&quot;)
+    private val casesDir = File(rootDir, &quot;cases&quot;)
+
+    fun ensureDirectories(): CaseStoreResult&lt;Unit&gt; {
+        if (!rootDir.exists() &amp;&amp; !rootDir.mkdirs()) {
+            return CaseStoreResult.Failed(CaseStoreFailure.DIRECTORY_UNUSABLE, &quot;cannot create ${rootDir.path}&quot;)
+        }
+        if (!rootDir.isDirectory) {
+            return CaseStoreResult.Failed(CaseStoreFailure.DIRECTORY_UNUSABLE, &quot;${rootDir.path} is not a directory&quot;)
+        }
+        for (dir in listOf(objectsDir, casesDir)) {
+            if (!dir.exists() &amp;&amp; !dir.mkdirs()) {
+                return CaseStoreResult.Failed(CaseStoreFailure.DIRECTORY_UNUSABLE, &quot;cannot create ${dir.path}&quot;)
+            }
+        }
+        return CaseStoreResult.Ok(Unit)
+    }
+
+    fun objectRelativePath(sha256Hex: String): String =
+        &quot;objects/${sha256Hex.substring(0, 2)}/$sha256Hex.bin&quot;
+
+    fun objectFile(sha256Hex: String): File = File(rootDir, objectRelativePath(sha256Hex))
+
+    fun caseDir(caseId: CaseId): File = File(casesDir, caseId.value)
+
+    fun manifestFile(caseId: CaseId): File = File(caseDir(caseId), &quot;manifest.json&quot;)
+
+    fun custodyFile(caseId: CaseId): File = File(caseDir(caseId), &quot;custody.jsonl&quot;)
+
+    // ── ingest ───────────────────────────────────────────────────────────────
+
+    /**
+     * @param openSource must return a FRESH stream each call; it is called twice only
+     *                   when the object already exists and must be compared.
+     */
+    fun ingest(
+        openSource: () -&gt; InputStream?,
+        declaredFileName: String,
+        declaredMimeType: String,
+        analyzerVersion: String,
+        nowUtcMillis: Long,
+        signer: CaseSigner = UnsignedCaseSigner
+    ): CaseStoreResult&lt;CaseManifest&gt; {
+        val dirs = ensureDirectories()
+        if (dirs is CaseStoreResult.Failed) return dirs
+
+        val tempFile = File(objectsDir, &quot;ingest-${nowUtcMillis}-${System.nanoTime()}.tmp&quot;)
+
+        val writeDigests: ContentDigests = try {
+            val source = openSource()
+                ?: return CaseStoreResult.Failed(CaseStoreFailure.SOURCE_UNREADABLE, &quot;openSource returned null&quot;)
+            source.use { input -&gt;
+                java.io.FileOutputStream(tempFile).use { out -&gt;
+                    ContentDigest.ofStream(input, out)
+                }
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            return CaseStoreResult.Failed(CaseStoreFailure.WRITE_FAILED, &quot;${e.javaClass.simpleName}: ${e.message}&quot;)
+        }
+
+        if (writeDigests.lengthBytes == 0L) {
+            tempFile.delete()
+            return CaseStoreResult.Failed(CaseStoreFailure.EMPTY_SOURCE, &quot;source produced zero bytes&quot;)
+        }
+
+        // Step 2: verify what actually landed on disk.
+        val verifyDigests: ContentDigests = try {
+            ContentDigest.ofFile(tempFile)
+        } catch (e: Exception) {
+            tempFile.delete()
+            return CaseStoreResult.Failed(CaseStoreFailure.WRITE_FAILED, &quot;re-read failed: ${e.message}&quot;)
+        }
+
+        if (!writeDigests.matches(verifyDigests)) {
+            tempFile.delete()
+            return CaseStoreResult.Failed(
+                CaseStoreFailure.DIGEST_MISMATCH_AFTER_WRITE,
+                &quot;stream digest ${writeDigests.sha256Hex} != on-disk digest ${verifyDigests.sha256Hex}&quot;
+            )
+        }
+
+        val finalFile = objectFile(verifyDigests.sha256Hex)
+        val parent = finalFile.parentFile
+        if (parent != null &amp;&amp; !parent.exists() &amp;&amp; !parent.mkdirs()) {
+            tempFile.delete()
+            return CaseStoreResult.Failed(CaseStoreFailure.DIRECTORY_UNUSABLE, &quot;cannot create ${parent.path}&quot;)
+        }
+
+        if (finalFile.exists()) {
+            val existing = try {
+                ContentDigest.ofFile(finalFile)
+            } catch (e: Exception) {
+                tempFile.delete()
+                return CaseStoreResult.Failed(CaseStoreFailure.INTEGRITY_VIOLATION, &quot;existing object unreadable: ${e.message}&quot;)
+            }
+            tempFile.delete()
+            if (!existing.matches(verifyDigests)) {
+                return CaseStoreResult.Failed(
+                    CaseStoreFailure.OBJECT_ALREADY_EXISTS,
+                    &quot;path collision with different content at ${finalFile.path}&quot;
+                )
+            }
+            // Identical content already stored: idempotent re-ingest.
+        } else {
+            val renamed = tempFile.renameTo(finalFile)
+            if (!renamed) {
+                val copied = try {
+                    tempFile.copyTo(finalFile, overwrite = false)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                tempFile.delete()
+                if (!copied) {
+                    return CaseStoreResult.Failed(CaseStoreFailure.WRITE_FAILED, &quot;cannot move temp into ${finalFile.path}&quot;)
+                }
+            }
+            finalFile.setReadOnly()
+        }
+
+        val caseId = CaseId.fromDigests(verifyDigests)
+        val dir = caseDir(caseId)
+        if (!dir.exists() &amp;&amp; !dir.mkdirs()) {
+            return CaseStoreResult.Failed(CaseStoreFailure.DIRECTORY_UNUSABLE, &quot;cannot create ${dir.path}&quot;)
+        }
+
+        val unsignedManifest = CaseManifest(
+            caseId = caseId,
+            schemaVersion = CaseManifest.SCHEMA_VERSION,
+            originalDigests = verifyDigests,
+            declaredFileName = sanitizeName(declaredFileName),
+            declaredMimeType = declaredMimeType.trim().ifEmpty { &quot;application/octet-stream&quot; },
+            objectRelativePath = objectRelativePath(verifyDigests.sha256Hex),
+            ingestedAtUtcMillis = nowUtcMillis,
+            analyzerVersion = analyzerVersion,
+            signature = SignatureState.Unsigned
+        )
+
+        val signed = applySignature(unsignedManifest, signer)
+
+        val manifestJson = DeterministicJson.write(manifestToJson(signed))
+        val target = manifestFile(caseId)
+        if (target.exists()) {
+            val existingJson = try {
+                target.readText(Charsets.UTF_8)
+            } catch (e: Exception) {
+                return CaseStoreResult.Failed(CaseStoreFailure.MANIFEST_MALFORMED, &quot;cannot read existing manifest: ${e.message}&quot;)
+            }
+            // Re-ingesting the same bytes must not rewrite history; keep the first manifest.
+            val existing = parseManifest(existingJson)
+                ?: return CaseStoreResult.Failed(CaseStoreFailure.MANIFEST_MALFORMED, &quot;existing manifest unparseable&quot;)
+            if (!existing.originalDigests.matches(verifyDigests)) {
+                return CaseStoreResult.Failed(
+                    CaseStoreFailure.INTEGRITY_VIOLATION,
+                    &quot;existing manifest for ${caseId.value} describes different content&quot;
+                )
+            }
+            return CaseStoreResult.Ok(existing)
+        }
+
+        return try {
+            target.writeText(manifestJson, Charsets.UTF_8)
+            CaseStoreResult.Ok(signed)
+        } catch (e: Exception) {
+            CaseStoreResult.Failed(CaseStoreFailure.WRITE_FAILED, &quot;manifest write: ${e.message}&quot;)
+        }
+    }
+
+    private fun applySignature(manifest: CaseManifest, signer: CaseSigner): CaseManifest {
+        val payload = canonicalSigningPayload(manifest)
+        val sig = signer.sign(payload) ?: return manifest.copy(signature = SignatureState.Unsigned)
+        val verified = try {
+            signer.verify(payload, sig)
+        } catch (_: Exception) {
+            false
+        }
+        return if (!verified) {
+            manifest.copy(
+                signature = SignatureState.Broken(signer.keyLabel, &quot;self-verification of fresh signature failed&quot;)
+            )
+        } else {
+            manifest.copy(
+                signature = SignatureState.Signed(
+                    keyLabel = signer.keyLabel,
+                    algorithm = signer.algorithm,
+                    signatureHex = ContentDigest.toHex(sig),
+                    publicKeyDerHex = signer.publicKeyDer()?.let { ContentDigest.toHex(it) }
+                )
+            )
+        }
+    }
+
+    /** The exact bytes a signature covers. Signature fields themselves are excluded. */
+    fun canonicalSigningPayload(manifest: CaseManifest): ByteArray {
+        val obj = JsonValue.obj(
+            &quot;analyzerVersion&quot; to JsonValue.str(manifest.analyzerVersion),
+            &quot;caseId&quot; to JsonValue.str(manifest.caseId.value),
+            &quot;declaredFileName&quot; to JsonValue.str(manifest.declaredFileName),
+            &quot;declaredMimeType&quot; to JsonValue.str(manifest.declaredMimeType),
+            &quot;ingestedAtUtcMillis&quot; to JsonValue.num(manifest.ingestedAtUtcMillis),
+            &quot;lengthBytes&quot; to JsonValue.num(manifest.originalDigests.lengthBytes),
+            &quot;objectRelativePath&quot; to JsonValue.str(manifest.objectRelativePath),
+            &quot;schemaVersion&quot; to JsonValue.num(manifest.schemaVersion.toLong()),
+            &quot;sha256&quot; to JsonValue.str(manifest.originalDigests.sha256Hex),
+            &quot;sha512&quot; to JsonValue.str(manifest.originalDigests.sha512Hex)
+        )
+        return DeterministicJson.write(obj).toByteArray(Charsets.UTF_8)
+    }
+
+    // ── read side ────────────────────────────────────────────────────────────
+
+    fun loadManifest(caseId: CaseId): CaseStoreResult&lt;CaseManifest&gt; {
+        val file = manifestFile(caseId)
+        if (!file.isFile) {
+            return CaseStoreResult.Failed(CaseStoreFailure.MANIFEST_MISSING, file.path)
+        }
+        val text = try {
+            file.readText(Charsets.UTF_8)
+        } catch (e: Exception) {
+            return CaseStoreResult.Failed(CaseStoreFailure.MANIFEST_MALFORMED, &quot;read: ${e.message}&quot;)
+        }
+        val parsed = parseManifest(text)
+            ?: return CaseStoreResult.Failed(CaseStoreFailure.MANIFEST_MALFORMED, &quot;unparseable manifest JSON&quot;)
+        return CaseStoreResult.Ok(parsed)
+    }
+
+    /**
+     * Recomputes both digests over the stored object and compares them with the manifest.
+     * Throws [IntegrityViolationException] on mismatch: this is deliberately not a soft
+     * result, because every downstream conclusion would be about the wrong bytes.
+     */
+    fun verifyIntegrity(manifest: CaseManifest): ContentDigests {
+        val file = File(rootDir, manifest.objectRelativePath)
+        if (!file.isFile) {
+            throw IntegrityViolationException(
+                manifest.caseId,
+                manifest.originalDigests,
+                ContentDigests(ContentDigest.zeroSha256Hex(), &quot;0&quot;.repeat(128), 0L)
+            )
+        }
+        val actual = ContentDigest.ofFile(file)
+        if (!actual.matches(manifest.originalDigests)) {
+            throw IntegrityViolationException(manifest.caseId, manifest.originalDigests, actual)
+        }
+        return actual
+    }
+
+    /** Opens the stored original after verifying it. Never hands out unverified bytes. */
+    fun openVerified(manifest: CaseManifest): InputStream {
+        verifyIntegrity(manifest)
+        return java.io.FileInputStream(File(rootDir, manifest.objectRelativePath))
+    }
+
+    fun listCaseIds(): List&lt;CaseId&gt; {
+        val dirs = casesDir.listFiles { f -&gt; f.isDirectory } ?: return emptyList()
+        return dirs.mapNotNull { d -&gt;
+            try {
+                CaseId(d.name)
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }.sortedBy { it.value }
+    }
+
+    // ── manifest serialisation ───────────────────────────────────────────────
+
+    fun manifestToJson(m: CaseManifest): JsonValue {
+        val sigJson: JsonValue = when (val s = m.signature) {
+            SignatureState.Unsigned -&gt; JsonValue.obj(&quot;state&quot; to JsonValue.str(&quot;UNSIGNED&quot;))
+            is SignatureState.Signed -&gt; JsonValue.obj(
+                &quot;algorithm&quot; to JsonValue.str(s.algorithm),
+                &quot;keyLabel&quot; to JsonValue.str(s.keyLabel),
+                &quot;publicKeyDerHex&quot; to (s.publicKeyDerHex?.let { JsonValue.str(it) } ?: JsonValue.Null),
+                &quot;signatureHex&quot; to JsonValue.str(s.signatureHex),
+                &quot;state&quot; to JsonValue.str(&quot;SIGNED&quot;)
+            )
+            is SignatureState.Broken -&gt; JsonValue.obj(
+                &quot;keyLabel&quot; to JsonValue.str(s.keyLabel),
+                &quot;reason&quot; to JsonValue.str(s.reason),
+                &quot;state&quot; to JsonValue.str(&quot;BROKEN&quot;)
+            )
+        }
+        return JsonValue.obj(
+            &quot;analyzerVersion&quot; to JsonValue.str(m.analyzerVersion),
+            &quot;caseId&quot; to JsonValue.str(m.caseId.value),
+            &quot;declaredFileName&quot; to JsonValue.str(m.declaredFileName),
+            &quot;declaredMimeType&quot; to JsonValue.str(m.declaredMimeType),
+            &quot;ingestedAtUtcMillis&quot; to JsonValue.num(m.ingestedAtUtcMillis),
+            &quot;lengthBytes&quot; to JsonValue.num(m.originalDigests.lengthBytes),
+            &quot;objectRelativePath&quot; to JsonValue.str(m.objectRelativePath),
+            &quot;schemaVersion&quot; to JsonValue.num(m.schemaVersion.toLong()),
+            &quot;sha256&quot; to JsonValue.str(m.originalDigests.sha256Hex),
+            &quot;sha512&quot; to JsonValue.str(m.originalDigests.sha512Hex),
+            &quot;signature&quot; to sigJson
+        )
+    }
+
+    fun parseManifest(json: String): CaseManifest? {
+        val root = DeterministicJson.parse(json)?.asObject() ?: return null
+        val caseIdValue = root.str(&quot;caseId&quot;) ?: return null
+        val sha256 = root.str(&quot;sha256&quot;) ?: return null
+        val sha512 = root.str(&quot;sha512&quot;) ?: return null
+        val length = root.long(&quot;lengthBytes&quot;) ?: return null
+        val schema = root.long(&quot;schemaVersion&quot;)?.toInt() ?: return null
+        val path = root.str(&quot;objectRelativePath&quot;) ?: return null
+        val ingestedAt = root.long(&quot;ingestedAtUtcMillis&quot;) ?: return null
+        val fileName = root.str(&quot;declaredFileName&quot;) ?: &quot;&quot;
+        val mime = root.str(&quot;declaredMimeType&quot;) ?: &quot;application/octet-stream&quot;
+        val analyzer = root.str(&quot;analyzerVersion&quot;) ?: &quot;unknown&quot;
+
+        val sigObj = root.obj(&quot;signature&quot;)
+        val signature: SignatureState = when (sigObj?.str(&quot;state&quot;)) {
+            &quot;SIGNED&quot; -&gt; SignatureState.Signed(
+                keyLabel = sigObj.str(&quot;keyLabel&quot;) ?: &quot;unknown&quot;,
+                algorithm = sigObj.str(&quot;algorithm&quot;) ?: &quot;unknown&quot;,
+                signatureHex = sigObj.str(&quot;signatureHex&quot;) ?: return null,
+                publicKeyDerHex = sigObj.str(&quot;publicKeyDerHex&quot;)
+            )
+            &quot;BROKEN&quot; -&gt; SignatureState.Broken(
+                keyLabel = sigObj.str(&quot;keyLabel&quot;) ?: &quot;unknown&quot;,
+                reason = sigObj.str(&quot;reason&quot;) ?: &quot;unspecified&quot;
+            )
+            else -&gt; SignatureState.Unsigned
+        }
+
+        return try {
+            CaseManifest(
+                caseId = CaseId(caseIdValue),
+                schemaVersion = schema,
+                originalDigests = ContentDigests(sha256, sha512, length),
+                declaredFileName = fileName,
+                declaredMimeType = mime,
+                objectRelativePath = path,
+                ingestedAtUtcMillis = ingestedAt,
+                analyzerVersion = analyzer,
+                signature = signature
+            )
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    private fun sanitizeName(name: String): String {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return &quot;unnamed&quot;
+        val cleaned = trimmed.replace(Regex(&quot;[\\p{Cntrl}/\\\\]&quot;), &quot;_&quot;)
+        return if (cleaned.length &lt;= 255) cleaned else cleaned.substring(0, 255)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§148 — <code>custody/ChainOfCustodyLedger.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.custody
+
+import com.example.armyalfa.photodna.case.CaseId
+import com.example.armyalfa.photodna.case.ContentDigest
+import com.example.armyalfa.photodna.export.DeterministicJson
+import com.example.armyalfa.photodna.export.JsonValue
+import java.io.File
+
+/**
+ * Append-only, hash-linked custody ledger.
+ *
+ * Each entry commits to its predecessor:
+ *
+ *   entryHash(n) = SHA-256( canonicalJson(seq, utcMillis, action, detailMap, prevHash) )
+ *   prevHash(0)  = 64 zeros
+ *   prevHash(n)  = entryHash(n-1)
+ *
+ * Editing entry k changes entryHash(k), which breaks prevHash(k+1), which breaks every
+ * entry after it. Deleting an entry breaks the sequence numbering AND the link.
+ * Appending a forged entry at the end is the one attack a pure hash chain does not stop;
+ * that is what the device-bound signature over the head hash is for (see [headAttestation]).
+ *
+ * Storage is JSON Lines: one canonical JSON object per line, appended, never rewritten.
+ */
+enum class CustodyAction(val wireName: String) {
+    CASE_CREATED(&quot;CASE_CREATED&quot;),
+    ORIGINAL_INGESTED(&quot;ORIGINAL_INGESTED&quot;),
+    INTEGRITY_VERIFIED(&quot;INTEGRITY_VERIFIED&quot;),
+    INTEGRITY_FAILED(&quot;INTEGRITY_FAILED&quot;),
+    ANALYSIS_STARTED(&quot;ANALYSIS_STARTED&quot;),
+    ANALYSIS_COMPLETED(&quot;ANALYSIS_COMPLETED&quot;),
+    ANALYSIS_CANCELLED(&quot;ANALYSIS_CANCELLED&quot;),
+    ENGINE_EXECUTED(&quot;ENGINE_EXECUTED&quot;),
+    ENGINE_SKIPPED(&quot;ENGINE_SKIPPED&quot;),
+    C2PA_VALIDATED(&quot;C2PA_VALIDATED&quot;),
+    REPORT_EXPORTED(&quot;REPORT_EXPORTED&quot;),
+    BUNDLE_SEALED(&quot;BUNDLE_SEALED&quot;),
+    CASE_OPENED(&quot;CASE_OPENED&quot;),
+    NOTE_ADDED(&quot;NOTE_ADDED&quot;);
+
+    companion object {
+        fun fromWireName(name: String): CustodyAction? = values().firstOrNull { it.wireName == name }
+    }
+}
+
+data class CustodyEntry(
+    val seq: Long,
+    val utcMillis: Long,
+    val action: CustodyAction,
+    /** Sorted-by-key string detail map; values are plain strings for determinism. */
+    val detail: Map&lt;String, String&gt;,
+    val prevHashHex: String,
+    val entryHashHex: String
+) {
+    init {
+        require(seq &gt;= 0L) { &quot;seq must be non-negative&quot; }
+        require(prevHashHex.length == 64) { &quot;prevHashHex must be 64 hex chars&quot; }
+        require(entryHashHex.length == 64) { &quot;entryHashHex must be 64 hex chars&quot; }
+    }
+}
+
+enum class LedgerIntegrity {
+    INTACT,
+    BROKEN_LINK,
+    BROKEN_SEQUENCE,
+    BROKEN_ENTRY_HASH,
+    EMPTY
+}
+
+data class LedgerVerification(
+    val integrity: LedgerIntegrity,
+    val entriesChecked: Int,
+    val firstBadSeq: Long?,
+    val detail: String
+) {
+    val isIntact: Boolean get() = integrity == LedgerIntegrity.INTACT
+}
+
+/**
+ * In-memory ledger with optional file persistence. Single-threaded by contract:
+ * all appends for one case go through one instance on one thread, which is how
+ * the sequence numbers stay gapless.
+ */
+class ChainOfCustodyLedger private constructor(
+    val caseId: CaseId,
+    private val entries: MutableList&lt;CustodyEntry&gt;
+) {
+
+    val size: Int get() = entries.size
+
+    fun snapshot(): List&lt;CustodyEntry&gt; = entries.toList()
+
+    fun headHashHex(): String =
+        if (entries.isEmpty()) ContentDigest.zeroSha256Hex() else entries[entries.size - 1].entryHashHex
+
+    fun append(
+        action: CustodyAction,
+        utcMillis: Long,
+        detail: Map&lt;String, String&gt; = emptyMap()
+    ): CustodyEntry {
+        require(utcMillis &gt; 0L) { &quot;utcMillis must be positive&quot; }
+        val seq = entries.size.toLong()
+        val prev = headHashHex()
+        val normalized = normalizeDetail(detail)
+        val hash = computeEntryHash(seq, utcMillis, action, normalized, prev)
+        val entry = CustodyEntry(seq, utcMillis, action, normalized, prev, hash)
+        entries.add(entry)
+        return entry
+    }
+
+    /** Verifies the whole chain from genesis. O(n) with one SHA-256 per entry. */
+    fun verify(): LedgerVerification {
+        if (entries.isEmpty()) {
+            return LedgerVerification(LedgerIntegrity.EMPTY, 0, null, &quot;Ledger contains no entries&quot;)
+        }
+        var expectedPrev = ContentDigest.zeroSha256Hex()
+        for (i in entries.indices) {
+            val e = entries[i]
+            if (e.seq != i.toLong()) {
+                return LedgerVerification(
+                    LedgerIntegrity.BROKEN_SEQUENCE, i, e.seq,
+                    &quot;Entry at index $i declares seq=${e.seq}&quot;
+                )
+            }
+            if (!ContentDigest.constantTimeEqualsHex(e.prevHashHex, expectedPrev)) {
+                return LedgerVerification(
+                    LedgerIntegrity.BROKEN_LINK, i, e.seq,
+                    &quot;Entry seq=${e.seq} prevHash=${e.prevHashHex} but predecessor hash is $expectedPrev&quot;
+                )
+            }
+            val recomputed = computeEntryHash(e.seq, e.utcMillis, e.action, e.detail, e.prevHashHex)
+            if (!ContentDigest.constantTimeEqualsHex(recomputed, e.entryHashHex)) {
+                return LedgerVerification(
+                    LedgerIntegrity.BROKEN_ENTRY_HASH, i, e.seq,
+                    &quot;Entry seq=${e.seq} content does not match its recorded hash&quot;
+                )
+            }
+            expectedPrev = e.entryHashHex
+        }
+        return LedgerVerification(
+            LedgerIntegrity.INTACT, entries.size, null,
+            &quot;All ${entries.size} entries verified, head=${headHashHex()}&quot;
+        )
+    }
+
+    /**
+     * The payload a device-bound key signs to stop end-append forgery.
+     * Covers the case id, the entry count and the head hash.
+     */
+    fun headAttestation(): ByteArray {
+        val obj = JsonValue.obj(
+            &quot;caseId&quot; to JsonValue.str(caseId.value),
+            &quot;entryCount&quot; to JsonValue.num(entries.size.toLong()),
+            &quot;headHash&quot; to JsonValue.str(headHashHex())
+        )
+        return DeterministicJson.write(obj).toByteArray(Charsets.UTF_8)
+    }
+
+    fun toJsonLines(): String {
+        val sb = StringBuilder()
+        for (e in entries) {
+            sb.append(DeterministicJson.write(entryToJson(e)))
+            sb.append(&#x27;\n&#x27;)
+        }
+        return sb.toString()
+    }
+
+    fun toJsonArray(): JsonValue = JsonValue.arr(entries.map { entryToJson(it) })
+
+    fun persist(file: File): Boolean = try {
+        file.parentFile?.mkdirs()
+        file.writeText(toJsonLines(), Charsets.UTF_8)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun normalizeDetail(detail: Map&lt;String, String&gt;): Map&lt;String, String&gt; {
+        if (detail.isEmpty()) return emptyMap()
+        val out = LinkedHashMap&lt;String, String&gt;(detail.size)
+        for (key in detail.keys.sorted()) {
+            out[key] = detail[key] ?: &quot;&quot;
+        }
+        return out
+    }
+
+    private fun entryToJson(e: CustodyEntry): JsonValue {
+        val detailPairs = e.detail.entries.sortedBy { it.key }
+            .map { it.key to JsonValue.str(it.value) }
+        return JsonValue.obj(
+            &quot;action&quot; to JsonValue.str(e.action.wireName),
+            &quot;detail&quot; to JsonValue.obj(detailPairs),
+            &quot;entryHash&quot; to JsonValue.str(e.entryHashHex),
+            &quot;prevHash&quot; to JsonValue.str(e.prevHashHex),
+            &quot;seq&quot; to JsonValue.num(e.seq),
+            &quot;utcMillis&quot; to JsonValue.num(e.utcMillis)
+        )
+    }
+
+    companion object {
+
+        fun create(caseId: CaseId): ChainOfCustodyLedger =
+            ChainOfCustodyLedger(caseId, ArrayList())
+
+        /** Rebuilds a ledger from persisted JSON Lines without re-hashing (verify separately). */
+        fun load(caseId: CaseId, jsonLines: String): ChainOfCustodyLedger? {
+            val list = ArrayList&lt;CustodyEntry&gt;()
+            for (rawLine in jsonLines.split(&#x27;\n&#x27;)) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                val obj = DeterministicJson.parse(line)?.asObject() ?: return null
+                val action = CustodyAction.fromWireName(obj.str(&quot;action&quot;) ?: return null) ?: return null
+                val detailObj = obj.obj(&quot;detail&quot;)
+                val detail = LinkedHashMap&lt;String, String&gt;()
+                if (detailObj != null) {
+                    for (key in detailObj.keys().sorted()) {
+                        detail[key] = detailObj.str(key) ?: &quot;&quot;
+                    }
+                }
+                val entry = try {
+                    CustodyEntry(
+                        seq = obj.long(&quot;seq&quot;) ?: return null,
+                        utcMillis = obj.long(&quot;utcMillis&quot;) ?: return null,
+                        action = action,
+                        detail = detail,
+                        prevHashHex = obj.str(&quot;prevHash&quot;) ?: return null,
+                        entryHashHex = obj.str(&quot;entryHash&quot;) ?: return null
+                    )
+                } catch (_: IllegalArgumentException) {
+                    return null
+                }
+                list.add(entry)
+            }
+            return ChainOfCustodyLedger(caseId, list)
+        }
+
+        fun loadFile(caseId: CaseId, file: File): ChainOfCustodyLedger? {
+            if (!file.isFile) return null
+            return try {
+                load(caseId, file.readText(Charsets.UTF_8))
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun computeEntryHash(
+            seq: Long,
+            utcMillis: Long,
+            action: CustodyAction,
+            detail: Map&lt;String, String&gt;,
+            prevHashHex: String
+        ): String {
+            val detailPairs = detail.entries.sortedBy { it.key }
+                .map { it.key to JsonValue.str(it.value) }
+            val obj = JsonValue.obj(
+                &quot;action&quot; to JsonValue.str(action.wireName),
+                &quot;detail&quot; to JsonValue.obj(detailPairs),
+                &quot;prevHash&quot; to JsonValue.str(prevHashHex),
+                &quot;seq&quot; to JsonValue.num(seq),
+                &quot;utcMillis&quot; to JsonValue.num(utcMillis)
+            )
+            return ContentDigest.sha256Hex(DeterministicJson.write(obj).toByteArray(Charsets.UTF_8))
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h2>§149 — <code>evidence/EvidenceGraph.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.evidence
+
+import com.example.armyalfa.photodna.case.EvidenceLabel
+import com.example.armyalfa.photodna.export.JsonValue
+
+/**
+ * Directed acyclic graph linking every finding to the data it was derived from,
+ * with evidence labels propagated along the edges.
+ *
+ * THE PROPAGATION RULE (this is the whole point of the class):
+ *
+ *   effectiveLabel(n) = min( ceiling(n), min over parents p of effectiveLabel(p) )
+ *
+ * A conclusion can never be stronger than the weakest thing it rests on. A noise
+ * statistic computed at native resolution has ceiling DIRECTLY_CALCULATED, but if one
+ * of its inputs is an EXIF ISO value (DECLARED_METADATA), its effective label is
+ * DECLARED_METADATA. That is not a technicality: it is the difference between
+ * &quot;we measured this&quot; and &quot;we measured this assuming the camera told the truth&quot;.
+ *
+ * Nodes with no parents (roots) take their own ceiling unchanged.
+ * A node whose parent is NOT_EXECUTED becomes NOT_EXECUTED: a conclusion derived from
+ * a measurement that never ran has no evidential content whatsoever.
+ */
+enum class EvidenceNodeKind(val wireName: String) {
+    SOURCE_BYTES(&quot;SOURCE_BYTES&quot;),
+    PARSED_STRUCTURE(&quot;PARSED_STRUCTURE&quot;),
+    DECLARED_FIELD(&quot;DECLARED_FIELD&quot;),
+    PIXEL_PLANE(&quot;PIXEL_PLANE&quot;),
+    MEASUREMENT(&quot;MEASUREMENT&quot;),
+    CRYPTO_VERIFICATION(&quot;CRYPTO_VERIFICATION&quot;),
+    FUSION(&quot;FUSION&quot;),
+    CONCLUSION(&quot;CONCLUSION&quot;);
+
+    companion object {
+        fun fromWireName(name: String): EvidenceNodeKind? = values().firstOrNull { it.wireName == name }
+    }
+}
+
+data class EvidenceNode(
+    val id: String,
+    val kind: EvidenceNodeKind,
+    val title: String,
+    /** The strongest label this node could ever carry on its own merits. */
+    val ceiling: EvidenceLabel,
+    /** Ids of nodes this one is derived from. Order is irrelevant; stored sorted. */
+    val parentIds: List&lt;String&gt;,
+    /** Free-form, already-canonical attributes for the report. */
+    val attributes: Map&lt;String, String&gt;,
+    val limitationNote: String
+) {
+    init {
+        require(id.isNotBlank()) { &quot;EvidenceNode id must not be blank&quot; }
+        require(title.isNotBlank()) { &quot;EvidenceNode title must not be blank&quot; }
+    }
+}
+
+enum class GraphProblem {
+    DUPLICATE_NODE_ID,
+    UNKNOWN_PARENT,
+    CYCLE_DETECTED,
+    EMPTY_GRAPH
+}
+
+data class GraphValidation(
+    val problem: GraphProblem?,
+    val detail: String,
+    val nodeIdsInvolved: List&lt;String&gt;
+) {
+    val isValid: Boolean get() = problem == null
+}
+
+data class ResolvedNode(
+    val node: EvidenceNode,
+    val effectiveLabel: EvidenceLabel,
+    /** Ids of the parents that forced the label down, empty when the ceiling held. */
+    val limitingParentIds: List&lt;String&gt;
+) {
+    val wasDowngraded: Boolean get() = effectiveLabel.rank &lt; node.ceiling.rank
+}
+
+class EvidenceGraph private constructor(
+    private val nodesById: LinkedHashMap&lt;String, EvidenceNode&gt;
+) {
+
+    val size: Int get() = nodesById.size
+
+    fun node(id: String): EvidenceNode? = nodesById[id]
+
+    fun allNodes(): List&lt;EvidenceNode&gt; = nodesById.values.sortedBy { it.id }
+
+    fun validate(): GraphValidation {
+        if (nodesById.isEmpty()) {
+            return GraphValidation(GraphProblem.EMPTY_GRAPH, &quot;Graph has no nodes&quot;, emptyList())
+        }
+        for ((id, node) in nodesById) {
+            for (p in node.parentIds) {
+                if (!nodesById.containsKey(p)) {
+                    return GraphValidation(
+                        GraphProblem.UNKNOWN_PARENT,
+                        &quot;Node &#x27;$id&#x27; references unknown parent &#x27;$p&#x27;&quot;,
+                        listOf(id, p)
+                    )
+                }
+            }
+        }
+        val cycle = findCycle()
+        if (cycle != null) {
+            return GraphValidation(
+                GraphProblem.CYCLE_DETECTED,
+                &quot;Cycle: ${cycle.joinToString(&quot; -&gt; &quot;)}&quot;,
+                cycle
+            )
+        }
+        return GraphValidation(null, &quot;Graph is a valid DAG with ${nodesById.size} nodes&quot;, emptyList())
+    }
+
+    /**
+     * Deterministic topological order: Kahn&#x27;s algorithm with a lexicographically
+     * sorted ready set, so the same graph always yields the same order.
+     */
+    fun topologicalOrder(): List&lt;String&gt; {
+        val indegree = HashMap&lt;String, Int&gt;(nodesById.size * 2)
+        val children = HashMap&lt;String, MutableList&lt;String&gt;&gt;(nodesById.size * 2)
+        for (id in nodesById.keys) {
+            indegree[id] = 0
+            children[id] = ArrayList()
+        }
+        for ((id, node) in nodesById) {
+            for (p in node.parentIds) {
+                indegree[id] = (indegree[id] ?: 0) + 1
+                children.getValue(p).add(id)
+            }
+        }
+        val ready = java.util.TreeSet&lt;String&gt;()
+        for ((id, deg) in indegree) if (deg == 0) ready.add(id)
+
+        val order = ArrayList&lt;String&gt;(nodesById.size)
+        while (ready.isNotEmpty()) {
+            val id = ready.first()
+            ready.remove(id)
+            order.add(id)
+            for (child in children.getValue(id).sorted()) {
+                val d = (indegree[child] ?: 0) - 1
+                indegree[child] = d
+                if (d == 0) ready.add(child)
+            }
+        }
+        return order
+    }
+
+    /** Applies the propagation rule across the whole graph. */
+    fun resolve(): Map&lt;String, ResolvedNode&gt; {
+        val validation = validate()
+        check(validation.isValid) { &quot;Cannot resolve an invalid graph: ${validation.detail}&quot; }
+
+        val resolved = LinkedHashMap&lt;String, ResolvedNode&gt;(nodesById.size * 2)
+        for (id in topologicalOrder()) {
+            val node = nodesById.getValue(id)
+            var effective = node.ceiling
+            val limiting = ArrayList&lt;String&gt;()
+            for (p in node.parentIds.sorted()) {
+                val parent = resolved.getValue(p)
+                if (parent.effectiveLabel.rank &lt; effective.rank) {
+                    effective = parent.effectiveLabel
+                    limiting.clear()
+                    limiting.add(p)
+                } else if (parent.effectiveLabel.rank == effective.rank &amp;&amp; effective.rank &lt; node.ceiling.rank) {
+                    limiting.add(p)
+                }
+            }
+            resolved[id] = ResolvedNode(node, effective, limiting)
+        }
+        return resolved
+    }
+
+    /** All ancestors of [id], sorted. Used by the report to show a finding&#x27;s provenance. */
+    fun ancestorsOf(id: String): List&lt;String&gt; {
+        val out = java.util.TreeSet&lt;String&gt;()
+        val stack = ArrayDeque&lt;String&gt;()
+        nodesById[id]?.parentIds?.forEach { stack.addLast(it) }
+        var guard = 0
+        while (stack.isNotEmpty() &amp;&amp; guard &lt; 100_000) {
+            guard++
+            val cur = stack.removeLast()
+            if (!out.add(cur)) continue
+            nodesById[cur]?.parentIds?.forEach { stack.addLast(it) }
+        }
+        return out.toList()
+    }
+
+    fun toJson(): JsonValue {
+        val resolved = resolve()
+        val nodeObjects = allNodes().map { n -&gt;
+            val r = resolved.getValue(n.id)
+            val attrPairs = n.attributes.entries.sortedBy { it.key }.map { it.key to JsonValue.str(it.value) }
+            JsonValue.obj(
+                &quot;attributes&quot; to JsonValue.obj(attrPairs),
+                &quot;ceiling&quot; to JsonValue.str(n.ceiling.wireName),
+                &quot;effectiveLabel&quot; to JsonValue.str(r.effectiveLabel.wireName),
+                &quot;id&quot; to JsonValue.str(n.id),
+                &quot;kind&quot; to JsonValue.str(n.kind.wireName),
+                &quot;limitationNote&quot; to JsonValue.str(n.limitationNote),
+                &quot;limitingParents&quot; to JsonValue.arr(r.limitingParentIds.sorted().map { JsonValue.str(it) }),
+                &quot;parents&quot; to JsonValue.arr(n.parentIds.sorted().map { JsonValue.str(it) }),
+                &quot;title&quot; to JsonValue.str(n.title),
+                &quot;wasDowngraded&quot; to JsonValue.bool(r.wasDowngraded)
+            )
+        }
+        return JsonValue.obj(
+            &quot;nodeCount&quot; to JsonValue.num(nodesById.size.toLong()),
+            &quot;nodes&quot; to JsonValue.arr(nodeObjects),
+            &quot;topologicalOrder&quot; to JsonValue.arr(topologicalOrder().map { JsonValue.str(it) })
+        )
+    }
+
+    private fun findCycle(): List&lt;String&gt;? {
+        val white = HashSet(nodesById.keys)
+        val grey = HashSet&lt;String&gt;()
+        val black = HashSet&lt;String&gt;()
+        val path = ArrayList&lt;String&gt;()
+
+        fun dfs(id: String): List&lt;String&gt;? {
+            white.remove(id)
+            grey.add(id)
+            path.add(id)
+            for (p in (nodesById[id]?.parentIds ?: emptyList()).sorted()) {
+                if (black.contains(p)) continue
+                if (grey.contains(p)) {
+                    val start = path.indexOf(p)
+                    return path.subList(if (start &gt;= 0) start else 0, path.size).toList() + p
+                }
+                val found = dfs(p)
+                if (found != null) return found
+            }
+            path.removeAt(path.size - 1)
+            grey.remove(id)
+            black.add(id)
+            return null
+        }
+
+        for (id in nodesById.keys.sorted()) {
+            if (!white.contains(id)) continue
+            val found = dfs(id)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    class Builder {
+        private val nodes = LinkedHashMap&lt;String, EvidenceNode&gt;()
+
+        fun add(node: EvidenceNode): Builder {
+            require(!nodes.containsKey(node.id)) { &quot;Duplicate evidence node id &#x27;${node.id}&#x27;&quot; }
+            nodes[node.id] = node.copy(parentIds = node.parentIds.distinct().sorted())
+            return this
+        }
+
+        fun add(
+            id: String,
+            kind: EvidenceNodeKind,
+            title: String,
+            ceiling: EvidenceLabel,
+            parentIds: List&lt;String&gt; = emptyList(),
+            attributes: Map&lt;String, String&gt; = emptyMap(),
+            limitationNote: String = &quot;&quot;
+        ): Builder = add(EvidenceNode(id, kind, title, ceiling, parentIds, attributes, limitationNote))
+
+        fun build(): EvidenceGraph = EvidenceGraph(LinkedHashMap(nodes))
+    }
+
+    companion object {
+        fun builder(): Builder = Builder()
+    }
+}
+</code></pre>
+<hr/>
+<h2>§150 — <code>export/DeterministicJson.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.export
+
+/**
+ * Minimal canonical JSON model, writer and parser.
+ *
+ * Determinism rules (all four are required for a reproducible bundle digest):
+ *  1. Object keys are emitted sorted by UTF-16 code unit, always.
+ *  2. No insignificant whitespace. One canonical spelling per value.
+ *  3. Integers are emitted as Long with no exponent, no decimal point, Locale-independent.
+ *  4. Doubles are emitted via a fixed 17-significant-digit round-trip form, Locale.US.
+ *     NaN and infinities are rejected at construction: they have no JSON spelling and
+ *     silently writing &quot;null&quot; instead would lose the distinction between
+ *     &quot;not computed&quot; and &quot;computed as undefined&quot;.
+ */
+sealed class JsonValue {
+
+    object Null : JsonValue()
+    data class Bool(val value: Boolean) : JsonValue()
+    data class IntNum(val value: Long) : JsonValue()
+    data class RealNum(val value: Double) : JsonValue() {
+        init {
+            require(value.isFinite()) { &quot;JSON numbers must be finite, was $value&quot; }
+        }
+    }
+
+    data class Str(val value: String) : JsonValue()
+    data class Arr(val items: List&lt;JsonValue&gt;) : JsonValue()
+    data class Obj(val entries: Map&lt;String, JsonValue&gt;) : JsonValue() {
+        fun keys(): Set&lt;String&gt; = entries.keys
+        fun get(key: String): JsonValue? = entries[key]
+        fun str(key: String): String? = (entries[key] as? Str)?.value
+        fun long(key: String): Long? = when (val v = entries[key]) {
+            is IntNum -&gt; v.value
+            is RealNum -&gt; v.value.toLong()
+            else -&gt; null
+        }
+
+        fun bool(key: String): Boolean? = (entries[key] as? Bool)?.value
+        fun obj(key: String): Obj? = entries[key] as? Obj
+        fun arr(key: String): Arr? = entries[key] as? Arr
+    }
+
+    fun asObject(): Obj? = this as? Obj
+    fun asArray(): Arr? = this as? Arr
+
+    companion object {
+        fun str(value: String): JsonValue = Str(value)
+        fun num(value: Long): JsonValue = IntNum(value)
+        fun num(value: Int): JsonValue = IntNum(value.toLong())
+        fun real(value: Double): JsonValue = RealNum(value)
+        fun bool(value: Boolean): JsonValue = Bool(value)
+        fun arr(items: List&lt;JsonValue&gt;): JsonValue = Arr(items)
+        fun obj(entries: List&lt;Pair&lt;String, JsonValue&gt;&gt;): JsonValue =
+            Obj(LinkedHashMap&lt;String, JsonValue&gt;().apply { for ((k, v) in entries) put(k, v) })
+
+        fun obj(vararg entries: Pair&lt;String, JsonValue&gt;): JsonValue = obj(entries.toList())
+    }
+}
+
+object DeterministicJson {
+
+    fun write(value: JsonValue): String {
+        val sb = StringBuilder(256)
+        writeValue(sb, value)
+        return sb.toString()
+    }
+
+    /** Pretty form for human reading only. Never hash the pretty form. */
+    fun writePretty(value: JsonValue, indent: Int = 2): String {
+        val sb = StringBuilder(512)
+        writePretty(sb, value, 0, indent)
+        return sb.toString()
+    }
+
+    private fun writeValue(sb: StringBuilder, value: JsonValue) {
+        when (value) {
+            is JsonValue.Null -&gt; sb.append(&quot;null&quot;)
+            is JsonValue.Bool -&gt; sb.append(if (value.value) &quot;true&quot; else &quot;false&quot;)
+            is JsonValue.IntNum -&gt; sb.append(value.value.toString())
+            is JsonValue.RealNum -&gt; sb.append(formatDouble(value.value))
+            is JsonValue.Str -&gt; writeString(sb, value.value)
+            is JsonValue.Arr -&gt; {
+                sb.append(&#x27;[&#x27;)
+                for (i in value.items.indices) {
+                    if (i &gt; 0) sb.append(&#x27;,&#x27;)
+                    writeValue(sb, value.items[i])
+                }
+                sb.append(&#x27;]&#x27;)
+            }
+            is JsonValue.Obj -&gt; {
+                sb.append(&#x27;{&#x27;)
+                val keys = value.entries.keys.sorted()
+                for (i in keys.indices) {
+                    if (i &gt; 0) sb.append(&#x27;,&#x27;)
+                    writeString(sb, keys[i])
+                    sb.append(&#x27;:&#x27;)
+                    writeValue(sb, value.entries.getValue(keys[i]))
+                }
+                sb.append(&#x27;}&#x27;)
+            }
+        }
+    }
+
+    private fun writePretty(sb: StringBuilder, value: JsonValue, depth: Int, indent: Int) {
+        val pad = &quot; &quot;.repeat(depth * indent)
+        val padInner = &quot; &quot;.repeat((depth + 1) * indent)
+        when (value) {
+            is JsonValue.Arr -&gt; {
+                if (value.items.isEmpty()) {
+                    sb.append(&quot;[]&quot;); return
+                }
+                sb.append(&quot;[\n&quot;)
+                for (i in value.items.indices) {
+                    sb.append(padInner)
+                    writePretty(sb, value.items[i], depth + 1, indent)
+                    if (i &lt; value.items.size - 1) sb.append(&#x27;,&#x27;)
+                    sb.append(&#x27;\n&#x27;)
+                }
+                sb.append(pad).append(&#x27;]&#x27;)
+            }
+            is JsonValue.Obj -&gt; {
+                if (value.entries.isEmpty()) {
+                    sb.append(&quot;{}&quot;); return
+                }
+                sb.append(&quot;{\n&quot;)
+                val keys = value.entries.keys.sorted()
+                for (i in keys.indices) {
+                    sb.append(padInner)
+                    writeString(sb, keys[i])
+                    sb.append(&quot;: &quot;)
+                    writePretty(sb, value.entries.getValue(keys[i]), depth + 1, indent)
+                    if (i &lt; keys.size - 1) sb.append(&#x27;,&#x27;)
+                    sb.append(&#x27;\n&#x27;)
+                }
+                sb.append(pad).append(&#x27;}&#x27;)
+            }
+            else -&gt; writeValue(sb, value)
+        }
+    }
+
+    internal fun formatDouble(v: Double): String {
+        if (v == v.toLong().toDouble() &amp;&amp; kotlin.math.abs(v) &lt; 1e15) {
+            return &quot;${v.toLong()}.0&quot;
+        }
+        return String.format(java.util.Locale.US, &quot;%.17g&quot;, v)
+            .trimEnd(&#x27;0&#x27;)
+            .let { if (it.endsWith(&#x27;.&#x27;)) it + &quot;0&quot; else it }
+    }
+
+    private fun writeString(sb: StringBuilder, s: String) {
+        sb.append(&#x27;&quot;&#x27;)
+        for (ch in s) {
+            when (ch) {
+                &#x27;&quot;&#x27; -&gt; sb.append(&quot;\\\&quot;&quot;)
+                &#x27;\\&#x27; -&gt; sb.append(&quot;\\\\&quot;)
+                &#x27;\n&#x27; -&gt; sb.append(&quot;\\n&quot;)
+                &#x27;\r&#x27; -&gt; sb.append(&quot;\\r&quot;)
+                &#x27;\t&#x27; -&gt; sb.append(&quot;\\t&quot;)
+                &#x27;\b&#x27; -&gt; sb.append(&quot;\\b&quot;)
+                &#x27;\u000C&#x27; -&gt; sb.append(&quot;\\f&quot;)
+                else -&gt; {
+                    if (ch.code &lt; 0x20 || ch.code == 0x7F) {
+                        sb.append(String.format(java.util.Locale.US, &quot;\\u%04x&quot;, ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        sb.append(&#x27;&quot;&#x27;)
+    }
+
+    // ── parser (only needs to read what this writer produces) ────────────────
+
+    fun parse(text: String): JsonValue? = try {
+        val p = Parser(text)
+        val v = p.parseValue()
+        p.skipWhitespace()
+        if (!p.atEnd()) null else v
+    } catch (_: Exception) {
+        null
+    }
+
+    private class Parser(private val s: String) {
+        private var i = 0
+
+        fun atEnd(): Boolean = i &gt;= s.length
+
+        fun skipWhitespace() {
+            while (i &lt; s.length &amp;&amp; (s[i] == &#x27; &#x27; || s[i] == &#x27;\n&#x27; || s[i] == &#x27;\r&#x27; || s[i] == &#x27;\t&#x27;)) i++
+        }
+
+        fun parseValue(): JsonValue {
+            skipWhitespace()
+            if (i &gt;= s.length) throw IllegalStateException(&quot;unexpected end&quot;)
+            return when (s[i]) {
+                &#x27;{&#x27; -&gt; parseObject()
+                &#x27;[&#x27; -&gt; parseArray()
+                &#x27;&quot;&#x27; -&gt; JsonValue.Str(parseString())
+                &#x27;t&#x27; -&gt; { expect(&quot;true&quot;); JsonValue.Bool(true) }
+                &#x27;f&#x27; -&gt; { expect(&quot;false&quot;); JsonValue.Bool(false) }
+                &#x27;n&#x27; -&gt; { expect(&quot;null&quot;); JsonValue.Null }
+                else -&gt; parseNumber()
+            }
+        }
+
+        private fun expect(lit: String) {
+            if (!s.startsWith(lit, i)) throw IllegalStateException(&quot;expected $lit at $i&quot;)
+            i += lit.length
+        }
+
+        private fun parseObject(): JsonValue {
+            i++ // {
+            val map = LinkedHashMap&lt;String, JsonValue&gt;()
+            skipWhitespace()
+            if (i &lt; s.length &amp;&amp; s[i] == &#x27;}&#x27;) { i++; return JsonValue.Obj(map) }
+            while (true) {
+                skipWhitespace()
+                val key = parseString()
+                skipWhitespace()
+                if (i &gt;= s.length || s[i] != &#x27;:&#x27;) throw IllegalStateException(&quot;expected &#x27;:&#x27; at $i&quot;)
+                i++
+                map[key] = parseValue()
+                skipWhitespace()
+                if (i &gt;= s.length) throw IllegalStateException(&quot;unterminated object&quot;)
+                when (s[i]) {
+                    &#x27;,&#x27; -&gt; { i++; continue }
+                    &#x27;}&#x27; -&gt; { i++; return JsonValue.Obj(map) }
+                    else -&gt; throw IllegalStateException(&quot;expected &#x27;,&#x27; or &#x27;}&#x27; at $i&quot;)
+                }
+            }
+        }
+
+        private fun parseArray(): JsonValue {
+            i++ // [
+            val items = ArrayList&lt;JsonValue&gt;()
+            skipWhitespace()
+            if (i &lt; s.length &amp;&amp; s[i] == &#x27;]&#x27;) { i++; return JsonValue.Arr(items) }
+            while (true) {
+                items.add(parseValue())
+                skipWhitespace()
+                if (i &gt;= s.length) throw IllegalStateException(&quot;unterminated array&quot;)
+                when (s[i]) {
+                    &#x27;,&#x27; -&gt; { i++; continue }
+                    &#x27;]&#x27; -&gt; { i++; return JsonValue.Arr(items) }
+                    else -&gt; throw IllegalStateException(&quot;expected &#x27;,&#x27; or &#x27;]&#x27; at $i&quot;)
+                }
+            }
+        }
+
+        private fun parseString(): String {
+            if (s[i] != &#x27;&quot;&#x27;) throw IllegalStateException(&quot;expected &#x27;\&quot;&#x27; at $i&quot;)
+            i++
+            val sb = StringBuilder()
+            while (i &lt; s.length) {
+                val c = s[i]
+                when {
+                    c == &#x27;&quot;&#x27; -&gt; { i++; return sb.toString() }
+                    c == &#x27;\\&#x27; -&gt; {
+                        i++
+                        if (i &gt;= s.length) throw IllegalStateException(&quot;bad escape&quot;)
+                        when (val e = s[i]) {
+                            &#x27;&quot;&#x27; -&gt; sb.append(&#x27;&quot;&#x27;)
+                            &#x27;\\&#x27; -&gt; sb.append(&#x27;\\&#x27;)
+                            &#x27;/&#x27; -&gt; sb.append(&#x27;/&#x27;)
+                            &#x27;n&#x27; -&gt; sb.append(&#x27;\n&#x27;)
+                            &#x27;r&#x27; -&gt; sb.append(&#x27;\r&#x27;)
+                            &#x27;t&#x27; -&gt; sb.append(&#x27;\t&#x27;)
+                            &#x27;b&#x27; -&gt; sb.append(&#x27;\b&#x27;)
+                            &#x27;f&#x27; -&gt; sb.append(&#x27;\u000C&#x27;)
+                            &#x27;u&#x27; -&gt; {
+                                val hex = s.substring(i + 1, i + 5)
+                                sb.append(hex.toInt(16).toChar())
+                                i += 4
+                            }
+                            else -&gt; throw IllegalStateException(&quot;bad escape \\$e&quot;)
+                        }
+                        i++
+                    }
+                    else -&gt; { sb.append(c); i++ }
+                }
+            }
+            throw IllegalStateException(&quot;unterminated string&quot;)
+        }
+
+        private fun parseNumber(): JsonValue {
+            val start = i
+            if (i &lt; s.length &amp;&amp; (s[i] == &#x27;-&#x27; || s[i] == &#x27;+&#x27;)) i++
+            var isReal = false
+            while (i &lt; s.length) {
+                val c = s[i]
+                if (c in &#x27;0&#x27;..&#x27;9&#x27;) { i++; continue }
+                if (c == &#x27;.&#x27; || c == &#x27;e&#x27; || c == &#x27;E&#x27; || c == &#x27;-&#x27; || c == &#x27;+&#x27;) { isReal = true; i++; continue }
+                break
+            }
+            val lit = s.substring(start, i)
+            if (lit.isEmpty()) throw IllegalStateException(&quot;empty number at $start&quot;)
+            return if (isReal) {
+                JsonValue.RealNum(lit.toDouble())
+            } else {
+                lit.toLongOrNull()?.let { JsonValue.IntNum(it) } ?: JsonValue.RealNum(lit.toDouble())
+            }
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h2>§151 — <code>export/CaseBundleExporter.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.export
+
+import com.example.armyalfa.photodna.case.CaseManifest
+import com.example.armyalfa.photodna.case.CaseStore
+import com.example.armyalfa.photodna.case.ContentDigest
+import com.example.armyalfa.photodna.case.SignatureState
+import com.example.armyalfa.photodna.custody.ChainOfCustodyLedger
+import com.example.armyalfa.photodna.evidence.EvidenceGraph
+
+/**
+ * Assembles the complete, reproducible case bundle.
+ *
+ * Reproducibility contract: for the same manifest, same ledger entries and same graph,
+ * [export] returns byte-identical JSON on every call, on every device, in every locale.
+ * The only time-dependent values in the bundle are ones that were already recorded
+ * (ingest time, ledger entry times); the exporter itself contributes no clock reading.
+ *
+ * The bundle digest is SHA-256 over the canonical JSON of everything EXCEPT the
+ * digest field itself, which is why [BundleExport.bodyJson] and [BundleExport.fullJson]
+ * are both returned: the body is what was hashed, the full document is what is shown.
+ */
+class CaseBundleExporter(private val store: CaseStore) {
+
+    data class BundleExport(
+        val bodyJson: String,
+        val fullJson: String,
+        val bundleSha256Hex: String,
+        val warnings: List&lt;String&gt;
+    ) {
+        fun shortDigest(): String = bundleSha256Hex.substring(0, 16).chunked(4).joinToString(&quot;-&quot;)
+    }
+
+    companion object {
+        const val BUNDLE_SCHEMA_VERSION: Int = 1
+    }
+
+    fun export(
+        manifest: CaseManifest,
+        ledger: ChainOfCustodyLedger,
+        graph: EvidenceGraph,
+        scorecard: JsonValue,
+        verifyIntegrity: Boolean = true
+    ): BundleExport {
+        val warnings = ArrayList&lt;String&gt;()
+
+        if (verifyIntegrity) {
+            try {
+                store.verifyIntegrity(manifest)
+            } catch (e: Exception) {
+                warnings.add(&quot;INTEGRITY: ${e.message}&quot;)
+            }
+        } else {
+            warnings.add(&quot;INTEGRITY: stored-object verification was skipped for this export&quot;)
+        }
+
+        val ledgerCheck = ledger.verify()
+        if (!ledgerCheck.isIntact) {
+            warnings.add(&quot;CUSTODY: ${ledgerCheck.integrity} at seq=${ledgerCheck.firstBadSeq}: ${ledgerCheck.detail}&quot;)
+        }
+
+        val graphCheck = graph.validate()
+        if (!graphCheck.isValid) {
+            warnings.add(&quot;GRAPH: ${graphCheck.problem}: ${graphCheck.detail}&quot;)
+        }
+
+        if (manifest.signature is SignatureState.Unsigned) {
+            warnings.add(&quot;SIGNATURE: case manifest is UNSIGNED; it records the ingest but attests nothing&quot;)
+        }
+        if (manifest.signature is SignatureState.Broken) {
+            warnings.add(&quot;SIGNATURE: case manifest signature is BROKEN: ${(manifest.signature as SignatureState.Broken).reason}&quot;)
+        }
+
+        val graphJson: JsonValue = if (graphCheck.isValid) {
+            graph.toJson()
+        } else {
+            JsonValue.obj(
+                &quot;error&quot; to JsonValue.str(graphCheck.detail),
+                &quot;nodeCount&quot; to JsonValue.num(graph.size.toLong())
+            )
+        }
+
+        val body = JsonValue.obj(
+            &quot;bundleSchemaVersion&quot; to JsonValue.num(BUNDLE_SCHEMA_VERSION.toLong()),
+            &quot;caseManifest&quot; to store.manifestToJson(manifest),
+            &quot;custody&quot; to JsonValue.obj(
+                &quot;entries&quot; to ledger.toJsonArray(),
+                &quot;entryCount&quot; to JsonValue.num(ledger.size.toLong()),
+                &quot;headHash&quot; to JsonValue.str(ledger.headHashHex()),
+                &quot;integrity&quot; to JsonValue.str(ledgerCheck.integrity.name),
+                &quot;integrityDetail&quot; to JsonValue.str(ledgerCheck.detail)
+            ),
+            &quot;evidenceGraph&quot; to graphJson,
+            &quot;scorecard&quot; to scorecard,
+            &quot;warnings&quot; to JsonValue.arr(warnings.sorted().map { JsonValue.str(it) })
+        )
+
+        val bodyJson = DeterministicJson.write(body)
+        val digest = ContentDigest.sha256Hex(bodyJson.toByteArray(Charsets.UTF_8))
+
+        val full = JsonValue.obj(
+            &quot;bundle&quot; to body,
+            &quot;bundleSha256&quot; to JsonValue.str(digest)
+        )
+
+        return BundleExport(
+            bodyJson = bodyJson,
+            fullJson = DeterministicJson.write(full),
+            bundleSha256Hex = digest,
+            warnings = warnings
+        )
+    }
+
+    /** Recomputes the digest of a previously exported bundle body. */
+    fun verifyBundle(bodyJson: String, expectedSha256Hex: String): Boolean =
+        ContentDigest.constantTimeEqualsHex(
+            ContentDigest.sha256Hex(bodyJson.toByteArray(Charsets.UTF_8)),
+            expectedSha256Hex
+        )
+}
+</code></pre>
+<hr/>
+<h2>§152 — <code>platform/AndroidKeystoreSigner.kt</code></h2>
+<p>The only Part 8 file that touches <code>android.*</code>.</p>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.platform
+
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import com.example.armyalfa.photodna.case.CaseSigner
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.Signature
+
+/**
+ * Device-bound case manifest signer backed by the Android Keystore.
+ *
+ * What this proves: the manifest was produced by this app installation on this device,
+ * and the private key never left the device&#x27;s secure hardware where StrongBox or a TEE
+ * is present. What it does NOT prove: anything about the photograph. The report must
+ * state that distinction, which is why the exporter prints the signature state verbatim
+ * rather than rendering a lock icon.
+ *
+ * Key policy:
+ *  - EC P-256, SHA-256 digest, generated once and reused for the lifetime of the install.
+ *  - setUserAuthenticationRequired(false): forensic ingest must work on a locked device
+ *    and in background work; requiring auth would make ingest fail unpredictably.
+ *  - No key attestation challenge is requested here; attestation certificates are a
+ *    Part 9 concern because verifying them needs the Google root, which needs network.
+ */
+class AndroidKeystoreSigner private constructor(
+    override val keyLabel: String,
+    private val privateKey: PrivateKey,
+    private val publicKey: PublicKey
+) : CaseSigner {
+
+    override val algorithm: String = &quot;SHA256withECDSA&quot;
+
+    override fun sign(payload: ByteArray): ByteArray? = try {
+        val s = Signature.getInstance(algorithm)
+        s.initSign(privateKey)
+        s.update(payload)
+        s.sign()
+    } catch (_: Exception) {
+        null
+    }
+
+    override fun verify(payload: ByteArray, signature: ByteArray): Boolean = try {
+        val s = Signature.getInstance(algorithm)
+        s.initVerify(publicKey)
+        s.update(payload)
+        s.verify(signature)
+    } catch (_: Exception) {
+        false
+    }
+
+    override fun publicKeyDer(): ByteArray? = try {
+        publicKey.encoded
+    } catch (_: Exception) {
+        null
+    }
+
+    companion object {
+
+        const val DEFAULT_ALIAS: String = &quot;photodna_case_manifest_v1&quot;
+        private const val PROVIDER: String = &quot;AndroidKeyStore&quot;
+
+        /**
+         * Returns a working signer, or null when no key could be obtained.
+         * Callers must fall back to UnsignedCaseSigner, never to a fake signature.
+         */
+        fun openOrCreate(alias: String = DEFAULT_ALIAS): AndroidKeystoreSigner? {
+            val existing = loadExisting(alias)
+            if (existing != null) return existing
+            return createNew(alias)
+        }
+
+        private fun loadExisting(alias: String): AndroidKeystoreSigner? = try {
+            val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
+            val key = ks.getKey(alias, null) as? PrivateKey
+            val cert = ks.getCertificate(alias)
+            if (key != null &amp;&amp; cert != null) {
+                AndroidKeystoreSigner(alias, key, cert.publicKey)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        private fun createNew(alias: String): AndroidKeystoreSigner? = try {
+            val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER)
+            val builder = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setUserAuthenticationRequired(false)
+            if (Build.VERSION.SDK_INT &gt;= Build.VERSION_CODES.S) {
+                try {
+                    builder.setIsStrongBoxBacked(true)
+                } catch (_: Exception) {
+                    builder.setIsStrongBoxBacked(false)
+                }
+            }
+            kpg.initialize(builder.build())
+            val kp = try {
+                kpg.generateKeyPair()
+            } catch (_: Exception) {
+                // StrongBox unavailable on this device: retry without it.
+                val fallback = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .setUserAuthenticationRequired(false)
+                    .build()
+                val kpg2 = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER)
+                kpg2.initialize(fallback)
+                kpg2.generateKeyPair()
+            }
+            AndroidKeystoreSigner(alias, kp.private, kp.public)
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h2>§153 — <code>case/ContentDigestTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.case
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+
+class ContentDigestTest {
+
+    /** NIST published SHA-256 of the empty string. */
+    private val emptySha256 = &quot;e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855&quot;
+
+    /** NIST published SHA-256 of &quot;abc&quot;. */
+    private val abcSha256 = &quot;ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad&quot;
+
+    @Test
+    fun known_sha256_vectors_match() {
+        assertEquals(emptySha256, ContentDigest.sha256Hex(ByteArray(0)))
+        assertEquals(abcSha256, ContentDigest.sha256Hex(&quot;abc&quot;.toByteArray(Charsets.US_ASCII)))
+    }
+
+    @Test
+    fun hex_round_trip_is_lossless() {
+        val data = ByteArray(256) { it.toByte() }
+        val hex = ContentDigest.toHex(data)
+        assertEquals(512, hex.length)
+        assertTrue(ContentDigest.constantTimeEquals(data, ContentDigest.fromHex(hex)))
+    }
+
+    @Test
+    fun stream_and_bytes_digests_agree() {
+        val data = ByteArray(300_000) { (it * 31).toByte() }
+        val fromBytes = ContentDigests = ContentDigest.ofBytes(data)
+        val fromStream = ContentDigest.ofStream(ByteArrayInputStream(data))
+        assertTrue(fromBytes.matches(fromStream))
+    }
+
+    @Test
+    fun stream_copy_and_digest_cover_identical_bytes() {
+        val data = ByteArray(200_000) { (it * 17 + 3).toByte() }
+        val sink = ByteArrayOutputStream()
+        val digests = ContentDigest.ofStream(ByteArrayInputStream(data), sink)
+        assertTrue(data.contentEquals(sink.toByteArray()))
+        assertTrue(digests.matches(ContentDigest.ofBytes(data)))
+        assertEquals(data.size.toLong(), digests.lengthBytes)
+    }
+
+    @Test
+    fun both_algorithms_cover_the_same_stream_length() {
+        val data = ByteArray(131_073) { (it xor (it ushr 8)).toByte() }
+        val digests = ContentDigest.ofBytes(data)
+        val expected512 = java.security.MessageDigest.getInstance(&quot;SHA-512&quot;).digest(data)
+        assertEquals(ContentDigest.toHex(expected512), digests.sha512Hex)
+        assertEquals(data.size.toLong(), digests.lengthBytes)
+    }
+
+    @Test
+    fun one_byte_change_changes_both_digests() {
+        val original = ByteArray(4096) { it.toByte() }
+        val modified = original.copyOf()
+        modified[2048] = modified[2048].xor(0x01)
+
+        val a = ContentDigest.ofBytes(original)
+        val b = ContentDigest.ofBytes(modified)
+
+        assertFalse(ContentDigest.constantTimeEqualsHex(a.sha256Hex, b.sha256Hex))
+        assertFalse(ContentDigest.constantTimeEqualsHex(a.sha512Hex, b.sha512Hex))
+        assertEquals(a.lengthBytes, b.lengthBytes)
+    }
+
+    @Test
+    fun short_id_is_stable_and_grouped() {
+        val digests = ContentDigest.ofBytes(&quot;abc&quot;.toByteArray(Charsets.US_ASCII))
+        assertEquals(&quot;ba78-16bf-8f01-cfea&quot;, digests.shortId())
+        assertEquals(32, CaseId.fromDigests(digests).value.length)
+    }
+
+    @Test
+    fun constant_time_comparison_rejects_length_and_content_mismatch() {
+        assertTrue(ContentDigest.constantTimeEquals(byteArrayOf(1, 2), byteArrayOf(1, 2)))
+        assertFalse(ContentDigest.constantTimeEquals(byteArrayOf(1, 2), byteArrayOf(1, 3)))
+        assertFalse(ContentDigest.constantTimeEquals(byteArrayOf(1, 2), byteArrayOf(1)))
+        assertTrue(ContentDigest.constantTimeEqualsHex(&quot;abcdef&quot;, &quot;abcdef&quot;))
+        assertFalse(ContentDigest.constantTimeEqualsHex(&quot;abcdef&quot;, &quot;abcdee&quot;))
+        assertFalse(ContentDigest.constantTimeEqualsHex(&quot;abcdef&quot;, &quot;abcdef00&quot;))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun invalid_hex_is_rejected() {
+        ContentDigest.fromHex(&quot;zz&quot;)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§154 — <code>case/CaseStoreTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.case
+
+import com.example.armyalfa.photodna.export.DeterministicJson
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.security.KeyPairGenerator
+import java.security.Signature
+
+class CaseStoreTest {
+
+    @Rule
+    @JvmField
+    val temporaryFolder: TemporaryFolder = TemporaryFolder()
+
+    private fun newStore(): CaseStore =
+        CaseStore(temporaryFolder.newFolder(&quot;case-store-${System.nanoTime()}&quot;))
+
+    private fun source(bytes: ByteArray): () -&gt; ByteArrayInputStream =
+        { ByteArrayInputStream(bytes) }
+
+    private class JcaTestSigner : CaseSigner {
+        private val keyPair = KeyPairGenerator.getInstance(&quot;EC&quot;).apply {
+            initialize(256)
+        }.generateKeyPair()
+
+        override val keyLabel: String = &quot;junit-case-key&quot;
+        override val algorithm: String = &quot;SHA256withECDSA&quot;
+
+        override fun sign(payload: ByteArray): ByteArray {
+            val signature = Signature.getInstance(algorithm)
+            signature.initSign(keyPair.private)
+            signature.update(payload)
+            return signature.sign()
+        }
+
+        override fun publicKeyDer(): ByteArray = keyPair.public.encoded
+
+        override fun verify(payload: ByteArray, signature: ByteArray): Boolean {
+            val verifier = Signature.getInstance(algorithm)
+            verifier.initVerify(keyPair.public)
+            verifier.update(payload)
+            return verifier.verify(signature)
+        }
+    }
+
+    @Test
+    fun ingest_writes_content_addressed_object_and_manifest() {
+        val store = newStore()
+        val data = ByteArray(20_000) { (it * 13).toByte() }
+
+        val result = store.ingest(
+            openSource = source(data),
+            declaredFileName = &quot;capture.jpg&quot;,
+            declaredMimeType = &quot;image/jpeg&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_000_000L
+        )
+
+        assertTrue(result is CaseStoreResult.Ok)
+        val manifest = (result as CaseStoreResult.Ok).value
+        assertEquals(ContentDigest.ofBytes(data), manifest.originalDigests)
+        assertEquals(CaseId.fromDigests(manifest.originalDigests), manifest.caseId)
+        assertEquals(&quot;capture.jpg&quot;, manifest.declaredFileName)
+        assertEquals(&quot;image/jpeg&quot;, manifest.declaredMimeType)
+        assertTrue(manifest.signature is SignatureState.Unsigned)
+
+        val objectFile = store.objectFile(manifest.originalDigests.sha256Hex)
+        assertTrue(objectFile.isFile)
+        assertTrue(data.contentEquals(objectFile.readBytes()))
+        assertTrue(store.manifestFile(manifest.caseId).isFile)
+        assertTrue(store.verifyIntegrity(manifest).matches(manifest.originalDigests))
+    }
+
+    @Test
+    fun signed_ingest_self_verifies_before_manifest_is_written() {
+        val store = newStore()
+        val signer = JcaTestSigner()
+        val data = ByteArray(8192) { (it * 7 + 1).toByte() }
+
+        val manifest = store.ingest(
+            openSource = source(data),
+            declaredFileName = &quot;signed.png&quot;,
+            declaredMimeType = &quot;image/png&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_100_000L,
+            signer = signer
+        ).valueOrNull()!!
+
+        val signed = manifest.signature as SignatureState.Signed
+        assertEquals(&quot;junit-case-key&quot;, signed.keyLabel)
+        assertEquals(&quot;SHA256withECDSA&quot;, signed.algorithm)
+        assertNotNull(signed.publicKeyDerHex)
+
+        val payload = store.canonicalSigningPayload(
+            manifest.copy(signature = SignatureState.Unsigned)
+        )
+        assertTrue(
+            signer.verify(
+                payload,
+                ContentDigest.fromHex(signed.signatureHex)
+            )
+        )
+    }
+
+    @Test
+    fun reingesting_identical_bytes_is_idempotent_and_does_not_rewrite_history() {
+        val store = newStore()
+        val data = ByteArray(4096) { it.toByte() }
+
+        val first = store.ingest(
+            openSource = source(data),
+            declaredFileName = &quot;first-name.jpg&quot;,
+            declaredMimeType = &quot;image/jpeg&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_200_000L
+        ).valueOrNull()!!
+
+        val second = store.ingest(
+            openSource = source(data),
+            declaredFileName = &quot;later-name.jpg&quot;,
+            declaredMimeType = &quot;application/octet-stream&quot;,
+            analyzerVersion = &quot;4.0.1-full&quot;,
+            nowUtcMillis = 1_800_000_300_000L
+        ).valueOrNull()!!
+
+        assertEquals(first, second)
+        assertEquals(&quot;first-name.jpg&quot;, second.declaredFileName)
+        assertEquals(1_800_000_200_000L, second.ingestedAtUtcMillis)
+        assertEquals(1, store.listCaseIds().size)
+    }
+
+    @Test
+    fun stored_object_substitution_throws_integrity_violation() {
+        val store = newStore()
+        val data = ByteArray(10_000) { (it * 5).toByte() }
+        val manifest = store.ingest(
+            openSource = source(data),
+            declaredFileName = &quot;evidence.webp&quot;,
+            declaredMimeType = &quot;image/webp&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_400_000L
+        ).valueOrNull()!!
+
+        val objectFile = store.objectFile(manifest.originalDigests.sha256Hex)
+        objectFile.setWritable(true)
+        val tampered = objectFile.readBytes()
+        tampered[tampered.size / 2] = tampered[tampered.size / 2].xor(0x40)
+        objectFile.writeBytes(tampered)
+
+        var thrown: IntegrityViolationException? = null
+        try {
+            store.verifyIntegrity(manifest)
+        } catch (e: IntegrityViolationException) {
+            thrown = e
+        }
+
+        assertNotNull(thrown)
+        assertEquals(manifest.caseId, thrown!!.caseId)
+        assertFalse(thrown.actual.matches(thrown.expected))
+    }
+
+    @Test
+    fun verified_open_refuses_tampered_bytes() {
+        val store = newStore()
+        val data = &quot;original evidence bytes&quot;.toByteArray()
+        val manifest = store.ingest(
+            openSource = source(data),
+            declaredFileName = &quot;sample.bin&quot;,
+            declaredMimeType = &quot;application/octet-stream&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_500_000L
+        ).valueOrNull()!!
+
+        store.openVerified(manifest).use {
+            assertTrue(data.contentEquals(it.readBytes()))
+        }
+
+        val objectFile = store.objectFile(manifest.originalDigests.sha256Hex)
+        objectFile.setWritable(true)
+        objectFile.appendBytes(byteArrayOf(0x7F))
+
+        var refused = false
+        try {
+            store.openVerified(manifest)
+        } catch (_: IntegrityViolationException) {
+            refused = true
+        }
+        assertTrue(refused)
+    }
+
+    @Test
+    fun manifest_round_trip_preserves_every_field() {
+        val store = newStore()
+        val data = ByteArray(1024) { (255 - it).toByte() }
+        val original = store.ingest(
+            openSource = source(data),
+            declaredFileName = &quot;roundtrip.tif&quot;,
+            declaredMimeType = &quot;image/tiff&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_600_000L,
+            signer = JcaTestSigner()
+        ).valueOrNull()!!
+
+        val json = DeterministicJson.write(store.manifestToJson(original))
+        val parsed = store.parseManifest(json)
+        assertEquals(original, parsed)
+    }
+
+    @Test
+    fun unsafe_filename_characters_are_sanitized() {
+        val store = newStore()
+        val manifest = store.ingest(
+            openSource = source(byteArrayOf(1, 2, 3)),
+            declaredFileName = &quot;../folder\\capture\u0000.jpg&quot;,
+            declaredMimeType = &quot;&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_700_000L
+        ).valueOrNull()!!
+
+        assertFalse(manifest.declaredFileName.contains(&#x27;/&#x27;))
+        assertFalse(manifest.declaredFileName.contains(&#x27;\\&#x27;))
+        assertFalse(manifest.declaredFileName.contains(&#x27;\u0000&#x27;))
+        assertEquals(&quot;application/octet-stream&quot;, manifest.declaredMimeType)
+    }
+
+    @Test
+    fun zero_length_source_is_rejected_distinctly() {
+        val store = newStore()
+        val result = store.ingest(
+            openSource = source(ByteArray(0)),
+            declaredFileName = &quot;empty.bin&quot;,
+            declaredMimeType = &quot;application/octet-stream&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_800_000L
+        )
+
+        assertTrue(result is CaseStoreResult.Failed)
+        assertEquals(
+            CaseStoreFailure.EMPTY_SOURCE,
+            (result as CaseStoreResult.Failed).failure
+        )
+    }
+
+    @Test
+    fun unreadable_source_is_rejected_distinctly() {
+        val store = newStore()
+        val result = store.ingest(
+            openSource = { null },
+            declaredFileName = &quot;missing.jpg&quot;,
+            declaredMimeType = &quot;image/jpeg&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_000_900_000L
+        )
+
+        assertTrue(result is CaseStoreResult.Failed)
+        assertEquals(
+            CaseStoreFailure.SOURCE_UNREADABLE,
+            (result as CaseStoreResult.Failed).failure
+        )
+    }
+
+    @Test
+    fun case_listing_is_sorted_by_content_identifier() {
+        val store = newStore()
+        val inputs = listOf(
+            ByteArray(10) { 3 },
+            ByteArray(10) { 1 },
+            ByteArray(10) { 2 }
+        )
+
+        for ((index, data) in inputs.withIndex()) {
+            store.ingest(
+                openSource = source(data),
+                declaredFileName = &quot;case-$index.bin&quot;,
+                declaredMimeType = &quot;application/octet-stream&quot;,
+                analyzerVersion = &quot;4.0.0-full&quot;,
+                nowUtcMillis = 1_800_001_000_000L + index
+            )
+        }
+
+        val ids = store.listCaseIds()
+        assertEquals(3, ids.size)
+        assertEquals(ids.sortedBy { it.value }, ids)
+    }
+}
+</code></pre>
+<hr/>
+<h2>§155 — <code>custody/ChainOfCustodyLedgerTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.custody
+
+import com.example.armyalfa.photodna.case.CaseId
+import com.example.armyalfa.photodna.case.ContentDigest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class ChainOfCustodyLedgerTest {
+
+    @Rule
+    @JvmField
+    val temporaryFolder: TemporaryFolder = TemporaryFolder()
+
+    private val caseId = CaseId(&quot;0123456789abcdef0123456789abcdef&quot;)
+
+    private fun populatedLedger(): ChainOfCustodyLedger {
+        val ledger = ChainOfCustodyLedger.create(caseId)
+        ledger.append(
+            CustodyAction.CASE_CREATED,
+            1_800_100_000_000L,
+            mapOf(&quot;analyzerVersion&quot; to &quot;4.0.0-full&quot;)
+        )
+        ledger.append(
+            CustodyAction.ORIGINAL_INGESTED,
+            1_800_100_001_000L,
+            mapOf(&quot;sha256&quot; to &quot;ab&quot;.repeat(32), &quot;lengthBytes&quot; to &quot;4096&quot;)
+        )
+        ledger.append(
+            CustodyAction.ANALYSIS_STARTED,
+            1_800_100_002_000L,
+            mapOf(&quot;pipeline&quot; to &quot;full&quot;, &quot;nativeScale&quot; to &quot;true&quot;)
+        )
+        return ledger
+    }
+
+    @Test
+    fun appended_entries_form_an_intact_hash_chain() {
+        val ledger = populatedLedger()
+        val entries = ledger.snapshot()
+
+        assertEquals(3, entries.size)
+        assertEquals(0L, entries[0].seq)
+        assertEquals(ContentDigest.zeroSha256Hex(), entries[0].prevHashHex)
+        assertEquals(entries[0].entryHashHex, entries[1].prevHashHex)
+        assertEquals(entries[1].entryHashHex, entries[2].prevHashHex)
+        assertEquals(entries.last().entryHashHex, ledger.headHashHex())
+
+        val verification = ledger.verify()
+        assertEquals(LedgerIntegrity.INTACT, verification.integrity)
+        assertEquals(3, verification.entriesChecked)
+        assertTrue(verification.isIntact)
+    }
+
+    @Test
+    fun detail_map_order_does_not_change_entry_hash() {
+        val a = ChainOfCustodyLedger.create(caseId)
+        val b = ChainOfCustodyLedger.create(caseId)
+
+        val entryA = a.append(
+            CustodyAction.ENGINE_EXECUTED,
+            1_800_100_010_000L,
+            linkedMapOf(&quot;engine&quot; to &quot;noise&quot;, &quot;coverage&quot; to &quot;1.0&quot;, &quot;status&quot; to &quot;OK&quot;)
+        )
+        val entryB = b.append(
+            CustodyAction.ENGINE_EXECUTED,
+            1_800_100_010_000L,
+            linkedMapOf(&quot;status&quot; to &quot;OK&quot;, &quot;engine&quot; to &quot;noise&quot;, &quot;coverage&quot; to &quot;1.0&quot;)
+        )
+
+        assertEquals(entryA.entryHashHex, entryB.entryHashHex)
+        assertEquals(entryA.detail, entryB.detail)
+    }
+
+    @Test
+    fun editing_a_persisted_action_breaks_entry_hash() {
+        val original = populatedLedger().toJsonLines()
+        val tampered = original.replaceFirst(
+            &quot;\&quot;ANALYSIS_STARTED\&quot;&quot;,
+            &quot;\&quot;ANALYSIS_COMPLETED\&quot;&quot;
+        )
+        val loaded = ChainOfCustodyLedger.load(caseId, tampered)
+        assertNotNull(loaded)
+
+        val verification = loaded!!.verify()
+        assertFalse(verification.isIntact)
+        assertEquals(LedgerIntegrity.BROKEN_ENTRY_HASH, verification.integrity)
+        assertEquals(2L, verification.firstBadSeq)
+    }
+
+    @Test
+    fun deleting_the_genesis_entry_breaks_sequence() {
+        val lines = populatedLedger().toJsonLines()
+            .lineSequence()
+            .filter { it.isNotBlank() }
+            .toList()
+        val withoutGenesis = lines.drop(1).joinToString(&quot;\n&quot;, postfix = &quot;\n&quot;)
+
+        val loaded = ChainOfCustodyLedger.load(caseId, withoutGenesis)
+        assertNotNull(loaded)
+        val verification = loaded!!.verify()
+
+        assertEquals(LedgerIntegrity.BROKEN_SEQUENCE, verification.integrity)
+        assertEquals(1L, verification.firstBadSeq)
+    }
+
+    @Test
+    fun changing_previous_hash_breaks_link_before_content_check() {
+        val json = populatedLedger().toJsonLines()
+        val entries = json.lineSequence().filter { it.isNotBlank() }.toList()
+        val originalPrev = populatedLedger().snapshot()[1].prevHashHex
+        val changedPrev = &quot;f&quot;.repeat(64)
+        val modifiedSecond = entries[1].replace(originalPrev, changedPrev)
+        val tampered = listOf(entries[0], modifiedSecond, entries[2])
+            .joinToString(&quot;\n&quot;, postfix = &quot;\n&quot;)
+
+        val loaded = ChainOfCustodyLedger.load(caseId, tampered)!!
+        val verification = loaded.verify()
+
+        assertEquals(LedgerIntegrity.BROKEN_LINK, verification.integrity)
+        assertEquals(1L, verification.firstBadSeq)
+    }
+
+    @Test
+    fun persistence_and_load_round_trip_are_byte_stable() {
+        val ledger = populatedLedger()
+        val file = temporaryFolder.newFile(&quot;custody.jsonl&quot;)
+        assertTrue(ledger.persist(file))
+
+        val firstBytes = file.readBytes()
+        val loaded = ChainOfCustodyLedger.loadFile(caseId, file)
+        assertNotNull(loaded)
+        assertTrue(loaded!!.verify().isIntact)
+        assertEquals(ledger.snapshot(), loaded.snapshot())
+
+        assertTrue(loaded.persist(file))
+        assertTrue(firstBytes.contentEquals(file.readBytes()))
+    }
+
+    @Test
+    fun appending_after_persistence_adds_only_the_new_record() {
+        val ledger = populatedLedger()
+        val file = temporaryFolder.newFile(&quot;append-only.jsonl&quot;)
+        assertTrue(ledger.persist(file))
+        val before = file.readBytes()
+
+        ledger.append(
+            CustodyAction.ANALYSIS_COMPLETED,
+            1_800_100_020_000L,
+            mapOf(&quot;verdict&quot; to &quot;INSUFFICIENT_EVIDENCE&quot;)
+        )
+        assertTrue(ledger.persist(file))
+        val after = file.readBytes()
+
+        assertTrue(after.size &gt; before.size)
+        assertTrue(after.copyOfRange(0, before.size).contentEquals(before))
+        val loaded = ChainOfCustodyLedger.loadFile(caseId, file)!!
+        assertTrue(loaded.verify().isIntact)
+        assertEquals(4, loaded.size)
+    }
+
+    @Test
+    fun head_attestation_is_deterministic_and_commits_to_entry_count() {
+        val ledger = populatedLedger()
+        val first = ledger.headAttestation()
+        val second = ledger.headAttestation()
+        assertTrue(first.contentEquals(second))
+
+        ledger.append(
+            CustodyAction.NOTE_ADDED,
+            1_800_100_030_000L,
+            mapOf(&quot;note&quot; to &quot;examiner observation&quot;)
+        )
+        assertFalse(first.contentEquals(ledger.headAttestation()))
+    }
+
+    @Test
+    fun different_detail_value_changes_entry_hash() {
+        val a = ChainOfCustodyLedger.create(caseId)
+        val b = ChainOfCustodyLedger.create(caseId)
+
+        val ea = a.append(
+            CustodyAction.ENGINE_EXECUTED,
+            1_800_100_040_000L,
+            mapOf(&quot;coverage&quot; to &quot;1.0000&quot;)
+        )
+        val eb = b.append(
+            CustodyAction.ENGINE_EXECUTED,
+            1_800_100_040_000L,
+            mapOf(&quot;coverage&quot; to &quot;0.9999&quot;)
+        )
+
+        assertFalse(ea.entryHashHex == eb.entryHashHex)
+    }
+
+    @Test
+    fun empty_ledger_has_explicit_empty_state() {
+        val ledger = ChainOfCustodyLedger.create(caseId)
+        val verification = ledger.verify()
+        assertEquals(LedgerIntegrity.EMPTY, verification.integrity)
+        assertFalse(verification.isIntact)
+        assertEquals(ContentDigest.zeroSha256Hex(), ledger.headHashHex())
+    }
+}
+</code></pre>
+<hr/>
+<h2>§156 — <code>evidence/EvidenceGraphTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.evidence
+
+import com.example.armyalfa.photodna.case.EvidenceLabel
+import com.example.armyalfa.photodna.export.DeterministicJson
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class EvidenceGraphTest {
+
+    @Test
+    fun strongest_child_is_downgraded_to_weakest_parent() {
+        val graph = EvidenceGraph.builder()
+            .add(
+                id = &quot;source&quot;,
+                kind = EvidenceNodeKind.SOURCE_BYTES,
+                title = &quot;Original file bytes&quot;,
+                ceiling = EvidenceLabel.DIRECTLY_EXTRACTED
+            )
+            .add(
+                id = &quot;iso&quot;,
+                kind = EvidenceNodeKind.DECLARED_FIELD,
+                title = &quot;EXIF ISO&quot;,
+                ceiling = EvidenceLabel.DECLARED_METADATA,
+                parentIds = listOf(&quot;source&quot;)
+            )
+            .add(
+                id = &quot;noise&quot;,
+                kind = EvidenceNodeKind.MEASUREMENT,
+                title = &quot;Poisson-Gaussian noise fit&quot;,
+                ceiling = EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;source&quot;, &quot;iso&quot;)
+            )
+            .add(
+                id = &quot;conclusion&quot;,
+                kind = EvidenceNodeKind.CONCLUSION,
+                title = &quot;Noise-family conclusion&quot;,
+                ceiling = EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;noise&quot;)
+            )
+            .build()
+
+        val resolved = graph.resolve()
+
+        assertEquals(EvidenceLabel.DIRECTLY_EXTRACTED, resolved.getValue(&quot;source&quot;).effectiveLabel)
+        assertEquals(EvidenceLabel.DECLARED_METADATA, resolved.getValue(&quot;iso&quot;).effectiveLabel)
+        assertEquals(EvidenceLabel.DECLARED_METADATA, resolved.getValue(&quot;noise&quot;).effectiveLabel)
+        assertEquals(EvidenceLabel.DECLARED_METADATA, resolved.getValue(&quot;conclusion&quot;).effectiveLabel)
+        assertTrue(resolved.getValue(&quot;noise&quot;).wasDowngraded)
+        assertEquals(listOf(&quot;iso&quot;), resolved.getValue(&quot;noise&quot;).limitingParentIds)
+    }
+
+    @Test
+    fun not_executed_parent_cascades_to_every_descendant() {
+        val graph = EvidenceGraph.builder()
+            .add(
+                &quot;resampling&quot;,
+                EvidenceNodeKind.MEASUREMENT,
+                &quot;Resampling detector&quot;,
+                EvidenceLabel.NOT_EXECUTED
+            )
+            .add(
+                &quot;fusion&quot;,
+                EvidenceNodeKind.FUSION,
+                &quot;Fusion gate&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;resampling&quot;)
+            )
+            .add(
+                &quot;verdict&quot;,
+                EvidenceNodeKind.CONCLUSION,
+                &quot;Final verdict&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;fusion&quot;)
+            )
+            .build()
+
+        val resolved = graph.resolve()
+        assertEquals(EvidenceLabel.NOT_EXECUTED, resolved.getValue(&quot;fusion&quot;).effectiveLabel)
+        assertEquals(EvidenceLabel.NOT_EXECUTED, resolved.getValue(&quot;verdict&quot;).effectiveLabel)
+    }
+
+    @Test
+    fun root_node_keeps_its_own_ceiling() {
+        val graph = EvidenceGraph.builder()
+            .add(
+                &quot;c2pa&quot;,
+                EvidenceNodeKind.CRYPTO_VERIFICATION,
+                &quot;C2PA signature and hard binding&quot;,
+                EvidenceLabel.CRYPTOGRAPHICALLY_VERIFIED
+            )
+            .build()
+
+        assertEquals(
+            EvidenceLabel.CRYPTOGRAPHICALLY_VERIFIED,
+            graph.resolve().getValue(&quot;c2pa&quot;).effectiveLabel
+        )
+    }
+
+    @Test
+    fun conclusion_with_crypto_and_extracted_parents_is_limited_to_extracted() {
+        val graph = EvidenceGraph.builder()
+            .add(
+                &quot;asset&quot;,
+                EvidenceNodeKind.SOURCE_BYTES,
+                &quot;Asset bytes&quot;,
+                EvidenceLabel.DIRECTLY_EXTRACTED
+            )
+            .add(
+                &quot;c2pa&quot;,
+                EvidenceNodeKind.CRYPTO_VERIFICATION,
+                &quot;Verified manifest&quot;,
+                EvidenceLabel.CRYPTOGRAPHICALLY_VERIFIED
+            )
+            .add(
+                &quot;joined&quot;,
+                EvidenceNodeKind.CONCLUSION,
+                &quot;Asset and manifest relationship&quot;,
+                EvidenceLabel.CRYPTOGRAPHICALLY_VERIFIED,
+                parentIds = listOf(&quot;asset&quot;, &quot;c2pa&quot;)
+            )
+            .build()
+
+        val joined = graph.resolve().getValue(&quot;joined&quot;)
+        assertEquals(EvidenceLabel.DIRECTLY_EXTRACTED, joined.effectiveLabel)
+        assertEquals(listOf(&quot;asset&quot;), joined.limitingParentIds)
+    }
+
+    @Test
+    fun unknown_parent_is_reported_before_resolution() {
+        val graph = EvidenceGraph.builder()
+            .add(
+                &quot;child&quot;,
+                EvidenceNodeKind.MEASUREMENT,
+                &quot;Child&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;missing&quot;)
+            )
+            .build()
+
+        val validation = graph.validate()
+        assertFalse(validation.isValid)
+        assertEquals(GraphProblem.UNKNOWN_PARENT, validation.problem)
+        assertTrue(validation.nodeIdsInvolved.contains(&quot;missing&quot;))
+    }
+
+    @Test
+    fun cycle_is_detected_with_involved_node_ids() {
+        val graph = EvidenceGraph.builder()
+            .add(
+                &quot;a&quot;,
+                EvidenceNodeKind.MEASUREMENT,
+                &quot;A&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;c&quot;)
+            )
+            .add(
+                &quot;b&quot;,
+                EvidenceNodeKind.MEASUREMENT,
+                &quot;B&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;a&quot;)
+            )
+            .add(
+                &quot;c&quot;,
+                EvidenceNodeKind.MEASUREMENT,
+                &quot;C&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;b&quot;)
+            )
+            .build()
+
+        val validation = graph.validate()
+        assertEquals(GraphProblem.CYCLE_DETECTED, validation.problem)
+        assertTrue(validation.nodeIdsInvolved.containsAll(listOf(&quot;a&quot;, &quot;b&quot;, &quot;c&quot;)))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun duplicate_node_id_is_rejected_at_build_time() {
+        EvidenceGraph.builder()
+            .add(
+                &quot;same&quot;,
+                EvidenceNodeKind.SOURCE_BYTES,
+                &quot;One&quot;,
+                EvidenceLabel.DIRECTLY_EXTRACTED
+            )
+            .add(
+                &quot;same&quot;,
+                EvidenceNodeKind.SOURCE_BYTES,
+                &quot;Two&quot;,
+                EvidenceLabel.DIRECTLY_EXTRACTED
+            )
+    }
+
+    @Test
+    fun topological_order_is_deterministic_regardless_of_insertion_order() {
+        val graphA = EvidenceGraph.builder()
+            .add(&quot;root-b&quot;, EvidenceNodeKind.SOURCE_BYTES, &quot;B&quot;, EvidenceLabel.DIRECTLY_EXTRACTED)
+            .add(&quot;root-a&quot;, EvidenceNodeKind.SOURCE_BYTES, &quot;A&quot;, EvidenceLabel.DIRECTLY_EXTRACTED)
+            .add(
+                &quot;child&quot;,
+                EvidenceNodeKind.CONCLUSION,
+                &quot;Child&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;root-b&quot;, &quot;root-a&quot;)
+            )
+            .build()
+
+        val graphB = EvidenceGraph.builder()
+            .add(&quot;root-a&quot;, EvidenceNodeKind.SOURCE_BYTES, &quot;A&quot;, EvidenceLabel.DIRECTLY_EXTRACTED)
+            .add(&quot;root-b&quot;, EvidenceNodeKind.SOURCE_BYTES, &quot;B&quot;, EvidenceLabel.DIRECTLY_EXTRACTED)
+            .add(
+                &quot;child&quot;,
+                EvidenceNodeKind.CONCLUSION,
+                &quot;Child&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;root-a&quot;, &quot;root-b&quot;)
+            )
+            .build()
+
+        assertEquals(listOf(&quot;root-a&quot;, &quot;root-b&quot;, &quot;child&quot;), graphA.topologicalOrder())
+        assertEquals(graphA.topologicalOrder(), graphB.topologicalOrder())
+        assertEquals(
+            DeterministicJson.write(graphA.toJson()),
+            DeterministicJson.write(graphB.toJson())
+        )
+    }
+
+    @Test
+    fun ancestor_listing_is_transitive_sorted_and_duplicate_free() {
+        val graph = EvidenceGraph.builder()
+            .add(&quot;root&quot;, EvidenceNodeKind.SOURCE_BYTES, &quot;Root&quot;, EvidenceLabel.DIRECTLY_EXTRACTED)
+            .add(
+                &quot;left&quot;,
+                EvidenceNodeKind.MEASUREMENT,
+                &quot;Left&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;root&quot;)
+            )
+            .add(
+                &quot;right&quot;,
+                EvidenceNodeKind.MEASUREMENT,
+                &quot;Right&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;root&quot;)
+            )
+            .add(
+                &quot;end&quot;,
+                EvidenceNodeKind.CONCLUSION,
+                &quot;End&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;right&quot;, &quot;left&quot;)
+            )
+            .build()
+
+        assertEquals(listOf(&quot;left&quot;, &quot;right&quot;, &quot;root&quot;), graph.ancestorsOf(&quot;end&quot;))
+    }
+
+    @Test
+    fun graph_json_records_ceiling_effective_label_and_downgrade() {
+        val graph = EvidenceGraph.builder()
+            .add(
+                &quot;declared&quot;,
+                EvidenceNodeKind.DECLARED_FIELD,
+                &quot;Declared&quot;,
+                EvidenceLabel.DECLARED_METADATA
+            )
+            .add(
+                &quot;calculated&quot;,
+                EvidenceNodeKind.MEASUREMENT,
+                &quot;Calculated&quot;,
+                EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;declared&quot;),
+                attributes = mapOf(&quot;r2&quot; to &quot;0.0049&quot;)
+            )
+            .build()
+
+        val json = DeterministicJson.write(graph.toJson())
+        assertTrue(json.contains(&quot;\&quot;ceiling\&quot;:\&quot;DIRECTLY_CALCULATED\&quot;&quot;))
+        assertTrue(json.contains(&quot;\&quot;effectiveLabel\&quot;:\&quot;DECLARED_METADATA\&quot;&quot;))
+        assertTrue(json.contains(&quot;\&quot;wasDowngraded\&quot;:true&quot;))
+        assertTrue(json.contains(&quot;\&quot;r2\&quot;:\&quot;0.0049\&quot;&quot;))
+    }
+}
+</code></pre>
+<hr/>
+<h2>§157 — <code>export/DeterministicJsonTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.export
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Locale
+
+class DeterministicJsonTest {
+
+    @Test
+    fun object_keys_are_sorted_regardless_of_insertion_order() {
+        val a = JsonValue.obj(
+            &quot;z&quot; to JsonValue.num(3),
+            &quot;a&quot; to JsonValue.num(1),
+            &quot;middle&quot; to JsonValue.num(2)
+        )
+        val b = JsonValue.obj(
+            &quot;middle&quot; to JsonValue.num(2),
+            &quot;z&quot; to JsonValue.num(3),
+            &quot;a&quot; to JsonValue.num(1)
+        )
+
+        val expected = &quot;{\&quot;a\&quot;:1,\&quot;middle\&quot;:2,\&quot;z\&quot;:3}&quot;
+        assertEquals(expected, DeterministicJson.write(a))
+        assertEquals(expected, DeterministicJson.write(b))
+    }
+
+    @Test
+    fun strings_are_escaped_without_data_loss() {
+        val original = &quot;quote=\&quot; slash=\\ newline=\n tab=\t control=\u0001&quot;
+        val json = DeterministicJson.write(JsonValue.str(original))
+        val parsed = DeterministicJson.parse(json)
+        assertEquals(original, (parsed as JsonValue.Str).value)
+        assertTrue(json.contains(&quot;\\\&quot;&quot;))
+        assertTrue(json.contains(&quot;\\\\&quot;))
+        assertTrue(json.contains(&quot;\\n&quot;))
+        assertTrue(json.contains(&quot;\\u0001&quot;))
+    }
+
+    @Test
+    fun integer_values_are_exact_across_long_range() {
+        val values = listOf(
+            Long.MIN_VALUE,
+            -9_007_199_254_740_993L,
+            -1L,
+            0L,
+            1L,
+            9_007_199_254_740_993L,
+            Long.MAX_VALUE
+        )
+        for (value in values) {
+            val json = DeterministicJson.write(JsonValue.num(value))
+            val parsed = DeterministicJson.parse(json)
+            assertEquals(value, (parsed as JsonValue.IntNum).value)
+        }
+    }
+
+    @Test
+    fun real_number_output_is_locale_independent() {
+        val old = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            val german = DeterministicJson.write(JsonValue.real(1234.125))
+            Locale.setDefault(Locale.FRANCE)
+            val french = DeterministicJson.write(JsonValue.real(1234.125))
+            Locale.setDefault(Locale.US)
+            val us = DeterministicJson.write(JsonValue.real(1234.125))
+
+            assertEquals(us, german)
+            assertEquals(us, french)
+            assertFalse(us.contains(&#x27;,&#x27;))
+            assertEquals(1234.125, (DeterministicJson.parse(us) as JsonValue.RealNum).value, 0.0)
+        } finally {
+            Locale.setDefault(old)
+        }
+    }
+
+    @Test
+    fun extreme_finite_doubles_are_written_without_exponent_corruption() {
+        val values = doubleArrayOf(
+            1.0e-300,
+            -1.0e-200,
+            1.0e20,
+            -9.87654321012345e120,
+            Double.MIN_VALUE,
+            Double.MAX_VALUE
+        )
+
+        for (value in values) {
+            val json = DeterministicJson.write(JsonValue.real(value))
+            val parsed = DeterministicJson.parse(json)
+            assertNotNull(&quot;Could not parse &#x27;$json&#x27;&quot;, parsed)
+            assertTrue(parsed is JsonValue.RealNum || parsed is JsonValue.IntNum)
+            val roundTrip = when (parsed) {
+                is JsonValue.RealNum -&gt; parsed.value
+                is JsonValue.IntNum -&gt; parsed.value.toDouble()
+                else -&gt; error(&quot;unexpected JSON type&quot;)
+            }
+            assertEquals(&quot;round-trip mismatch for $value serialized as $json&quot;, value, roundTrip, 0.0)
+        }
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun nan_is_rejected_instead_of_becoming_null() {
+        JsonValue.real(Double.NaN)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun positive_infinity_is_rejected() {
+        JsonValue.real(Double.POSITIVE_INFINITY)
+    }
+
+    @Test
+    fun nested_document_round_trips() {
+        val original = JsonValue.obj(
+            &quot;array&quot; to JsonValue.arr(
+                listOf(
+                    JsonValue.num(1),
+                    JsonValue.bool(true),
+                    JsonValue.Null,
+                    JsonValue.str(&quot;value&quot;)
+                )
+            ),
+            &quot;nested&quot; to JsonValue.obj(
+                &quot;a&quot; to JsonValue.real(0.125),
+                &quot;b&quot; to JsonValue.str(&quot;text&quot;)
+            )
+        )
+
+        val json = DeterministicJson.write(original)
+        val parsed = DeterministicJson.parse(json)
+        assertEquals(original, parsed)
+        assertEquals(json, DeterministicJson.write(parsed!!))
+    }
+
+    @Test
+    fun malformed_json_is_rejected_cleanly() {
+        assertEquals(null, DeterministicJson.parse(&quot;{&quot;))
+        assertEquals(null, DeterministicJson.parse(&quot;[1,]&quot;))
+        assertEquals(null, DeterministicJson.parse(&quot;\&quot;unterminated&quot;))
+        assertEquals(null, DeterministicJson.parse(&quot;{\&quot;a\&quot;:1 trailing}&quot;))
+    }
+
+    @Test
+    fun pretty_form_parses_to_the_same_value_as_canonical_form() {
+        val value = JsonValue.obj(
+            &quot;case&quot; to JsonValue.str(&quot;abc&quot;),
+            &quot;values&quot; to JsonValue.arr(listOf(JsonValue.num(1), JsonValue.num(2)))
+        )
+        val canonical = DeterministicJson.write(value)
+        val pretty = DeterministicJson.writePretty(value)
+
+        assertEquals(value, DeterministicJson.parse(canonical))
+        assertEquals(value, DeterministicJson.parse(pretty))
+        assertTrue(pretty.contains(&#x27;\n&#x27;))
+    }
+}
+</code></pre>
+<hr/>
+<h2>§158 — <code>export/CaseBundleExporterTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.export
+
+import com.example.armyalfa.photodna.case.CaseManifest
+import com.example.armyalfa.photodna.case.CaseStore
+import com.example.armyalfa.photodna.case.CaseStoreResult
+import com.example.armyalfa.photodna.custody.ChainOfCustodyLedger
+import com.example.armyalfa.photodna.custody.CustodyAction
+import com.example.armyalfa.photodna.evidence.EvidenceGraph
+import com.example.armyalfa.photodna.evidence.EvidenceNodeKind
+import com.example.armyalfa.photodna.case.EvidenceLabel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.util.Locale
+
+class CaseBundleExporterTest {
+
+    @Rule
+    @JvmField
+    val temporaryFolder: TemporaryFolder = TemporaryFolder()
+
+    private data class Fixture(
+        val store: CaseStore,
+        val manifest: CaseManifest,
+        val ledger: ChainOfCustodyLedger,
+        val graph: EvidenceGraph,
+        val scorecard: JsonValue
+    )
+
+    private fun fixture(): Fixture {
+        val store = CaseStore(temporaryFolder.newFolder(&quot;bundle-${System.nanoTime()}&quot;))
+        val data = ByteArray(16_384) { (it * 19 + 7).toByte() }
+        val result = store.ingest(
+            openSource = { ByteArrayInputStream(data) },
+            declaredFileName = &quot;bundle-case.jpg&quot;,
+            declaredMimeType = &quot;image/jpeg&quot;,
+            analyzerVersion = &quot;4.0.0-full&quot;,
+            nowUtcMillis = 1_800_200_000_000L
+        )
+        val manifest = (result as CaseStoreResult.Ok).value
+
+        val ledger = ChainOfCustodyLedger.create(manifest.caseId)
+        ledger.append(
+            CustodyAction.CASE_CREATED,
+            1_800_200_000_000L,
+            mapOf(&quot;caseId&quot; to manifest.caseId.value)
+        )
+        ledger.append(
+            CustodyAction.ORIGINAL_INGESTED,
+            1_800_200_001_000L,
+            mapOf(
+                &quot;sha256&quot; to manifest.originalDigests.sha256Hex,
+                &quot;lengthBytes&quot; to manifest.originalDigests.lengthBytes.toString()
+            )
+        )
+        ledger.append(
+            CustodyAction.ANALYSIS_COMPLETED,
+            1_800_200_100_000L,
+            mapOf(&quot;verdict&quot; to &quot;INSUFFICIENT_EVIDENCE&quot;)
+        )
+
+        val graph = EvidenceGraph.builder()
+            .add(
+                id = &quot;source&quot;,
+                kind = EvidenceNodeKind.SOURCE_BYTES,
+                title = &quot;Immutable original bytes&quot;,
+                ceiling = EvidenceLabel.DIRECTLY_EXTRACTED,
+                attributes = mapOf(&quot;sha256&quot; to manifest.originalDigests.sha256Hex)
+            )
+            .add(
+                id = &quot;noise&quot;,
+                kind = EvidenceNodeKind.MEASUREMENT,
+                title = &quot;Heteroscedastic noise model&quot;,
+                ceiling = EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;source&quot;),
+                attributes = mapOf(&quot;r2&quot; to &quot;0.0049&quot;),
+                limitationNote = &quot;Low fit quality; no positive claim.&quot;
+            )
+            .add(
+                id = &quot;verdict&quot;,
+                kind = EvidenceNodeKind.CONCLUSION,
+                title = &quot;Final case verdict&quot;,
+                ceiling = EvidenceLabel.DIRECTLY_CALCULATED,
+                parentIds = listOf(&quot;noise&quot;),
+                attributes = mapOf(&quot;value&quot; to &quot;INSUFFICIENT_EVIDENCE&quot;)
+            )
+            .build()
+
+        val scorecard = JsonValue.obj(
+            &quot;coverageFraction&quot; to JsonValue.real(1.0),
+            &quot;positiveFamilies&quot; to JsonValue.num(0),
+            &quot;schemaVersion&quot; to JsonValue.num(3),
+            &quot;verdict&quot; to JsonValue.str(&quot;INSUFFICIENT_EVIDENCE&quot;)
+        )
+
+        return Fixture(store, manifest, ledger, graph, scorecard)
+    }
+
+    @Test
+    fun identical_inputs_produce_byte_identical_exports() {
+        val f = fixture()
+        val exporter = CaseBundleExporter(f.store)
+
+        val first = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+        val second = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+        assertEquals(first.bodyJson, second.bodyJson)
+        assertEquals(first.fullJson, second.fullJson)
+        assertEquals(first.bundleSha256Hex, second.bundleSha256Hex)
+        assertEquals(64, first.bundleSha256Hex.length)
+    }
+
+    @Test
+    fun bundle_digest_verifies_and_detects_one_byte_change() {
+        val f = fixture()
+        val exporter = CaseBundleExporter(f.store)
+        val export = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+        assertTrue(exporter.verifyBundle(export.bodyJson, export.bundleSha256Hex))
+
+        val bytes = export.bodyJson.toByteArray(Charsets.UTF_8)
+        bytes[bytes.size / 2] = bytes[bytes.size / 2].xor(0x01)
+        val modified = String(bytes, Charsets.UTF_8)
+
+        assertFalse(exporter.verifyBundle(modified, export.bundleSha256Hex))
+    }
+
+    @Test
+    fun unsigned_manifest_is_reported_as_warning_not_hidden() {
+        val f = fixture()
+        val export = CaseBundleExporter(f.store)
+            .export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+        assertTrue(export.warnings.any { it.contains(&quot;UNSIGNED&quot;) })
+        assertTrue(export.fullJson.contains(&quot;case manifest is UNSIGNED&quot;))
+        assertTrue(export.fullJson.contains(&quot;\&quot;state\&quot;:\&quot;UNSIGNED\&quot;&quot;))
+    }
+
+    @Test
+    fun object_integrity_failure_is_visible_in_export_warnings() {
+        val f = fixture()
+        val objectFile = f.store.objectFile(f.manifest.originalDigests.sha256Hex)
+        objectFile.setWritable(true)
+        val bytes = objectFile.readBytes()
+        bytes[0] = bytes[0].xor(0x20)
+        objectFile.writeBytes(bytes)
+
+        val export = CaseBundleExporter(f.store)
+            .export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+        assertTrue(export.warnings.any { it.startsWith(&quot;INTEGRITY:&quot;) })
+        assertTrue(export.fullJson.contains(&quot;Integrity violation&quot;))
+    }
+
+    @Test
+    fun skipped_integrity_check_is_never_silent() {
+        val f = fixture()
+        val export = CaseBundleExporter(f.store).export(
+            manifest = f.manifest,
+            ledger = f.ledger,
+            graph = f.graph,
+            scorecard = f.scorecard,
+            verifyIntegrity = false
+        )
+
+        assertTrue(export.warnings.any { it.contains(&quot;verification was skipped&quot;) })
+    }
+
+    @Test
+    fun export_is_locale_independent() {
+        val f = fixture()
+        val exporter = CaseBundleExporter(f.store)
+        val originalLocale = Locale.getDefault()
+
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            val german = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+            Locale.setDefault(Locale.JAPAN)
+            val japanese = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+            Locale.setDefault(Locale.US)
+            val us = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+            assertEquals(us.fullJson, german.fullJson)
+            assertEquals(us.fullJson, japanese.fullJson)
+            assertEquals(us.bundleSha256Hex, german.bundleSha256Hex)
+            assertEquals(us.bundleSha256Hex, japanese.bundleSha256Hex)
+        } finally {
+            Locale.setDefault(originalLocale)
+        }
+    }
+
+    @Test
+    fun appending_a_custody_entry_changes_bundle_digest() {
+        val f = fixture()
+        val exporter = CaseBundleExporter(f.store)
+        val before = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+        f.ledger.append(
+            CustodyAction.REPORT_EXPORTED,
+            1_800_200_200_000L,
+            mapOf(&quot;format&quot; to &quot;canonical-json&quot;)
+        )
+        val after = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+        assertFalse(before.bundleSha256Hex == after.bundleSha256Hex)
+        assertFalse(before.fullJson == after.fullJson)
+    }
+
+    @Test
+    fun scorecard_change_changes_bundle_digest() {
+        val f = fixture()
+        val exporter = CaseBundleExporter(f.store)
+        val before = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+
+        val changedScorecard = JsonValue.obj(
+            &quot;coverageFraction&quot; to JsonValue.real(1.0),
+            &quot;positiveFamilies&quot; to JsonValue.num(2),
+            &quot;schemaVersion&quot; to JsonValue.num(3),
+            &quot;verdict&quot; to JsonValue.str(&quot;MULTI_CUE_TAMPER_EVIDENCE&quot;)
+        )
+        val after = exporter.export(f.manifest, f.ledger, f.graph, changedScorecard)
+
+        assertFalse(before.bundleSha256Hex == after.bundleSha256Hex)
+    }
+
+    @Test
+    fun full_document_embeds_the_digest_of_the_body_only() {
+        val f = fixture()
+        val exporter = CaseBundleExporter(f.store)
+        val export = exporter.export(f.manifest, f.ledger, f.graph, f.scorecard)
+        val parsed = DeterministicJson.parse(export.fullJson)!!.asObject()!!
+
+        assertEquals(export.bundleSha256Hex, parsed.str(&quot;bundleSha256&quot;))
+        assertTrue(parsed.obj(&quot;bundle&quot;) != null)
+        assertTrue(exporter.verifyBundle(export.bodyJson, parsed.str(&quot;bundleSha256&quot;)!!))
+    }
+}
+</code></pre>
+<hr/>
+<h2>§159 — Mandatory corrections before running the Part 8 suite</h2>
+<p>Two methods shown earlier in this part require the following exact in-place replacements. These are not optional refinements: the first prevents scientific-notation corruption; the second makes ledger persistence genuinely append-only while preserving the existing public API.</p>
+<h3>159.1 Replace <code>formatDouble</code> in <code>export/DeterministicJson.kt</code></h3>
+<p>Replace only the existing <code>internal fun formatDouble(...)</code> method with:</p>
+<pre><code class="language-kotlin">internal fun formatDouble(v: Double): String {
+    require(v.isFinite()) { &quot;JSON numbers must be finite, was $v&quot; }
+
+    /*
+     * BigDecimal.valueOf uses Double.toString&#x27;s exact round-trip decimal, then
+     * stripTrailingZeros + toPlainString removes exponent spelling without changing
+     * the represented Double. This avoids the fatal failure of trimming zeroes from
+     * the end of an exponent, where &quot;1.0000000000000000e+20&quot; could become &quot;1...e+2&quot;.
+     */
+    val plain = java.math.BigDecimal.valueOf(v)
+        .stripTrailingZeros()
+        .toPlainString()
+
+    return if (plain.contains(&#x27;.&#x27;)) plain else &quot;$plain.0&quot;
+}
+</code></pre>
+<p>This gives one locale-independent spelling and exact parse round-tripping for every finite <code>Double</code>, including <code>Double.MIN_VALUE</code>, <code>Double.MAX_VALUE</code>, values above <code>Long.MAX_VALUE</code> and values below <code>1e-300</code>.</p>
+<h3>159.2 Replace <code>persist</code> in <code>custody/ChainOfCustodyLedger.kt</code></h3>
+<p>Replace only the existing <code>fun persist(file: File): Boolean</code> method with:</p>
+<pre><code class="language-kotlin">fun persist(file: File): Boolean {
+    return try {
+        val parent = file.parentFile
+        if (parent != null &amp;&amp; !parent.exists() &amp;&amp; !parent.mkdirs()) return false
+
+        if (!file.exists() || file.length() == 0L) {
+            java.io.FileOutputStream(file, false).use { out -&gt;
+                val bytes = toJsonLines().toByteArray(Charsets.UTF_8)
+                out.write(bytes)
+                out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: java.io.SyncFailedException) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        val persisted = loadFile(caseId, file) ?: return false
+        if (!persisted.verify().isIntact) return false
+
+        val diskEntries = persisted.snapshot()
+        if (diskEntries.size &gt; entries.size) return false
+
+        /*
+         * The existing file must be an exact prefix of this in-memory ledger.
+         * If any historical entry differs, refuse to write instead of rewriting it.
+         */
+        for (i in diskEntries.indices) {
+            if (diskEntries[i] != entries[i]) return false
+        }
+
+        if (diskEntries.size == entries.size) return true
+
+        val missing = entries.subList(diskEntries.size, entries.size)
+        java.io.FileOutputStream(file, true).use { out -&gt;
+            for (entry in missing) {
+                val detailPairs = entry.detail.entries.sortedBy { it.key }
+                    .map { it.key to JsonValue.str(it.value) }
+                val line = DeterministicJson.write(
+                    JsonValue.obj(
+                        &quot;action&quot; to JsonValue.str(entry.action.wireName),
+                        &quot;detail&quot; to JsonValue.obj(detailPairs),
+                        &quot;entryHash&quot; to JsonValue.str(entry.entryHashHex),
+                        &quot;prevHash&quot; to JsonValue.str(entry.prevHashHex),
+                        &quot;seq&quot; to JsonValue.num(entry.seq),
+                        &quot;utcMillis&quot; to JsonValue.num(entry.utcMillis)
+                    )
+                )
+                out.write(line.toByteArray(Charsets.UTF_8))
+                out.write(&#x27;\n&#x27;.code)
+            }
+            out.flush()
+            try {
+                out.fd.sync()
+            } catch (_: java.io.SyncFailedException) {
+                return false
+            }
+        }
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+</code></pre>
+<p>The replacement preserves <code>persist(file): Boolean</code>, refuses to overwrite or truncate existing history, verifies that persisted entries are an exact prefix, appends only missing entries, flushes them and requests an <code>fsync</code>.</p>
+<h3>159.3 Add the missing test import in <code>case/CaseStoreTest.kt</code></h3>
+<p>The Kotlin test uses <code>ByteArray.xor</code>. Add this import with the other imports:</p>
+<pre><code class="language-kotlin">import kotlin.experimental.xor
+</code></pre>
+<h3>159.4 Add the missing test import in <code>custody/ChainOfCustodyLedgerTest.kt</code></h3>
+<p>No additional imports are required.</p>
+<h3>159.5 Add the missing test import in <code>export/CaseBundleExporterTest.kt</code></h3>
+<p>Add:</p>
+<pre><code class="language-kotlin">import kotlin.experimental.xor
+</code></pre>
+<h3>159.6 Add the missing test import in <code>case/ContentDigestTest.kt</code></h3>
+<p>Add:</p>
+<pre><code class="language-kotlin">import kotlin.experimental.xor
+</code></pre>
+<hr/>
+<h2>§160 — Integration, build order, acceptance gates and next delivery</h2>
+<h3>160.1 Final file placement</h3></div></body></html>

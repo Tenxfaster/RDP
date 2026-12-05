@@ -1,0 +1,3921 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PhotoDNA Forensic Studio — Part 4 (closing delivery)</h1>
+<p>Part 4 closes every gap listed in the previous status review: the compile reconciliation, the seven engines that were specified but not yet written, region-level splicing localization, the full pipeline wiring, the exact entry point the integration contract requires, the integration guide, ProGuard rules, Gradle wiring, and eight new JUnit 4 test classes.</p>
+<p><strong>Delivery order</strong></p>
+<table><thead><tr><th>§</th><th>File</th><th>Layer</th><th>Status</th></tr></thead><tbody><tr><td>49</td><td><code>contracts/ForensicContracts.kt</code></td><td>L0</td><td>authoritative replacement (superset)</td></tr><tr><td>50</td><td><code>contracts/ForensicImageInput.kt</code></td><td>L0</td><td>authoritative replacement</td></tr><tr><td>51</td><td><code>dsp/PixelGeometry.kt</code></td><td>L3</td><td>authoritative replacement of the 2A-1 geometry half</td></tr><tr><td>52</td><td><code>dsp/PlaneFactory.kt</code></td><td>L3</td><td>new, removes the <code>ImagePlanes</code> dependency from new engines</td></tr><tr><td>53</td><td><code>dsp/BlockDct.kt</code></td><td>L3</td><td>new, 8x8 FDCT/IDCT + NxN DCT-II</td></tr><tr><td>54</td><td><code>engines/JpegGridPhaseEngine.kt</code></td><td>L4</td><td>new</td></tr><tr><td>55</td><td><code>engines/JpegGhostEngine.kt</code></td><td>L4</td><td>new</td></tr><tr><td>56</td><td><code>engines/ElaEngine.kt</code></td><td>L4</td><td>new</td></tr><tr><td>57</td><td><code>engines/CfaParityEngine.kt</code></td><td>L4</td><td>new</td></tr><tr><td>58</td><td><code>engines/SpectralSignalEngine.kt</code></td><td>L4</td><td>new</td></tr><tr><td>59</td><td><code>engines/PerceptualHashEngine.kt</code></td><td>L4</td><td>new</td></tr><tr><td>60</td><td><code>engines/SteganographyEngine.kt</code></td><td>L4</td><td>new</td></tr><tr><td>61</td><td><code>fusion/SplicingLocalizationFusion.kt</code></td><td>L5</td><td>new</td></tr><tr><td>62</td><td><code>fusion/FusionGate.kt</code></td><td>L5</td><td>replacement (v2, adds 7 families)</td></tr><tr><td>63</td><td><code>report/ForensicReportAssembler.kt</code></td><td>L7</td><td>replacement (schema 4, regions + engine states)</td></tr><tr><td>64</td><td><code>vault/PrnuVaultBridge.kt</code></td><td>L4</td><td>new, single adaptation point for Part 2D</td></tr><tr><td>65</td><td><code>ui/LensProcessor.kt</code></td><td>L6</td><td>new</td></tr><tr><td>66</td><td><code>ui/PhotoDnaStudioController.kt</code></td><td>L6</td><td>new, replaces <code>ForensicStudioViewModel.kt</code></td></tr><tr><td>67</td><td><code>ui/PhotoDnaStudioScreen.kt</code></td><td>L6</td><td>new, replaces <code>ForensicStudioScreen.kt</code>, exact entry signature</td></tr><tr><td>68</td><td><code>INTEGRATION_GUIDE.md</code></td><td>docs</td><td>new</td></tr><tr><td>69</td><td><code>proguard-rules.pro</code> + Gradle</td><td>build</td><td>new</td></tr><tr><td>70–77</td><td>eight test classes</td><td>L8</td><td>new</td></tr><tr><td>78</td><td>Part 3 compile-fix register</td><td>—</td><td>exact edits</td></tr><tr><td>79</td><td>Final inventory, defect map, honest limits, handoff checklist</td><td>—</td><td>—</td></tr></tbody></table>
+<hr/>
+<h2>49. <code>contracts/ForensicContracts.kt</code> (authoritative replacement)</h2>
+<p>Replace the Part 1A file of the same name with this. It is a strict superset: every name Parts 1A–3 used is here, plus the states Part 4 needs. Replacing it removes the signature drift flagged in Part 3 §45.</p>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.contracts
+
+/**
+ * PHOTO DNA — Layer L0 contracts.
+ *
+ * Authoritative definition of evidence labelling, execution state, measured
+ * values, coverage accounting and byte traceability. Nothing in this file
+ * depends on Android or on any other layer.
+ *
+ * Doctrine encoded here:
+ *   - A zero, a null, an unsupported operation and a not-executed operation are
+ *     four different states and are never collapsed.
+ *   - Every measured value carries the provenance of how it was obtained.
+ *   - Coverage is an accounting identity: evaluated + skipped == expected.
+ */
+
+/** How a value came to exist. Never upgrade a label to make a report look stronger. */
+enum class EvidenceLabel {
+    /** Read verbatim out of the file&#x27;s bytes (a marker length, a chunk CRC). */
+    DIRECTLY_EXTRACTED,
+
+    /** Computed deterministically from decoded samples (a mean, a histogram). */
+    DIRECTLY_CALCULATED,
+
+    /** Estimated by a statistical procedure with a stated model and threshold. */
+    STATISTICALLY_INFERRED,
+
+    /** Produced by a fitted model whose assumptions may not hold for this image. */
+    MODEL_INFERRED,
+
+    /** Asserted by the file itself (EXIF, XMP, C2PA claim) and not independently checked. */
+    DECLARED_METADATA,
+
+    /** A signature chain was validated against a trust anchor. Never set by a parser alone. */
+    CRYPTOGRAPHICALLY_VERIFIED,
+
+    /** Present in the file but not verified. The ceiling for all embedded metadata. */
+    UNVERIFIED,
+
+    /** The operation does not apply to this container or colour model. */
+    UNSUPPORTED,
+
+    /** Measured, but the measurement cannot support any conclusion. */
+    INSUFFICIENT_EVIDENCE,
+
+    /** Fusion-level: a measured cue that cleared its stated threshold. */
+    SUPPORTED,
+
+    /** Fusion-level: measured but below threshold, or coverage was inadequate. */
+    INCONCLUSIVE
+}
+
+/** What the engine actually did. */
+enum class ExecutionState {
+    COMPLETE, PARTIAL, ABSENT, UNSUPPORTED, NOT_EXECUTED,
+    INSUFFICIENT_DATA, INCONCLUSIVE, FAILED, INVALID_INPUT, NOT_APPLICABLE, SKIPPED
+}
+
+/** Container families the module recognises by binary magic, never by file name. */
+enum class ImageCodec {
+    JPEG, PNG, WEBP, HEIF, AVIF, TIFF, DNG, GIF, BMP, UNKNOWN;
+
+    val isJpeg: Boolean get() = this == JPEG
+    /** Formats whose samples reach us without an 8x8 DCT stage. */
+    val isLossless: Boolean get() = this == PNG || this == BMP || this == TIFF || this == DNG
+}
+
+/**
+ * A stated scientific limitation of a measurement.
+ * [affectsConclusion] is true when this limitation changed, or could have
+ * changed, the verdict; those are printed first in the report.
+ */
+data class LimitationNote(
+    val code: String,
+    val message: String,
+    val affectsConclusion: Boolean
+) {
+    init {
+        require(code.isNotBlank()) { &quot;limitation code must not be blank&quot; }
+        require(message.isNotBlank()) { &quot;limitation message must not be blank&quot; }
+    }
+}
+
+/** Half-open byte interval [start, endExclusive) inside the analysed file. */
+data class ByteRange(val start: Long, val endExclusive: Long) {
+    init {
+        require(start &gt;= 0L) { &quot;start must be &gt;= 0, was $start&quot; }
+        require(endExclusive &gt;= start) { &quot;endExclusive ($endExclusive) &lt; start ($start)&quot; }
+    }
+
+    val length: Long get() = endExclusive - start
+
+    fun overlaps(other: ByteRange): Boolean =
+        start &lt; other.endExclusive &amp;&amp; other.start &lt; endExclusive
+
+    override fun toString(): String = &quot;[$start,$endExclusive)&quot;
+}
+
+/**
+ * Coverage accounting for any engine that walks units (tiles, blocks, ROIs).
+ * The invariant is enforced at construction so a report can never claim a
+ * coverage it did not achieve.
+ */
+data class CoverageRecord(
+    val expected: Long,
+    val evaluated: Long,
+    val skipped: Long
+) {
+    init {
+        require(expected &gt;= 0L &amp;&amp; evaluated &gt;= 0L &amp;&amp; skipped &gt;= 0L) {
+            &quot;coverage counts must be non-negative: e=$expected v=$evaluated s=$skipped&quot;
+        }
+        require(expected == evaluated + skipped) {
+            &quot;coverage identity violated: $evaluated + $skipped != $expected&quot;
+        }
+    }
+
+    val fraction: Double get() = if (expected &lt;= 0L) 0.0 else evaluated.toDouble() / expected.toDouble()
+
+    companion object {
+        fun of(expected: Long, evaluated: Long): CoverageRecord =
+            CoverageRecord(expected, evaluated, expected - evaluated)
+
+        val NONE = CoverageRecord(0L, 0L, 0L)
+    }
+}
+
+/** A single measured quantity with its provenance. */
+sealed class ForensicValue {
+    abstract val label: EvidenceLabel
+
+    data class Numeric(
+        val value: Double,
+        val unit: String,
+        override val label: EvidenceLabel
+    ) : ForensicValue() {
+        init { require(value.isFinite()) { &quot;Numeric must be finite, was $value&quot; } }
+    }
+
+    data class IntegerCount(
+        val value: Long,
+        override val label: EvidenceLabel
+    ) : ForensicValue()
+
+    data class Categorical(
+        val value: String,
+        override val label: EvidenceLabel
+    ) : ForensicValue() {
+        init { require(value.isNotBlank()) { &quot;Categorical must not be blank&quot; } }
+    }
+
+    data class Text(
+        val value: String,
+        override val label: EvidenceLabel
+    ) : ForensicValue()
+
+    data class Flag(
+        val value: Boolean,
+        override val label: EvidenceLabel
+    ) : ForensicValue()
+
+    /** Explicitly not measured, with the reason. Distinct from a zero. */
+    data class Absent(
+        val reason: String,
+        override val label: EvidenceLabel = EvidenceLabel.INSUFFICIENT_EVIDENCE
+    ) : ForensicValue()
+}
+
+/** Convenience builders so engines do not repeat constructor noise. */
+object Values {
+    fun MutableMap&lt;String, ForensicValue&gt;.num(
+        key: String, value: Double, unit: String,
+        label: EvidenceLabel = EvidenceLabel.DIRECTLY_CALCULATED
+    ) {
+        if (value.isFinite()) this[key] = ForensicValue.Numeric(value, unit, label)
+        else this[key] = ForensicValue.Absent(&quot;non-finite result&quot;, EvidenceLabel.INSUFFICIENT_EVIDENCE)
+    }
+
+    fun MutableMap&lt;String, ForensicValue&gt;.count(
+        key: String, value: Long, label: EvidenceLabel = EvidenceLabel.DIRECTLY_CALCULATED
+    ) { this[key] = ForensicValue.IntegerCount(value, label) }
+
+    fun MutableMap&lt;String, ForensicValue&gt;.cat(
+        key: String, value: String, label: EvidenceLabel
+    ) { this[key] = ForensicValue.Categorical(value, label) }
+
+    fun MutableMap&lt;String, ForensicValue&gt;.text(
+        key: String, value: String, label: EvidenceLabel
+    ) { this[key] = ForensicValue.Text(value, label) }
+
+    fun MutableMap&lt;String, ForensicValue&gt;.flag(
+        key: String, value: Boolean, label: EvidenceLabel
+    ) { this[key] = ForensicValue.Flag(value, label) }
+
+    fun MutableMap&lt;String, ForensicValue&gt;.coverage(prefix: String, c: CoverageRecord) {
+        count(&quot;$prefix.coverage.expected&quot;, c.expected)
+        count(&quot;$prefix.coverage.evaluated&quot;, c.evaluated)
+        count(&quot;$prefix.coverage.skipped&quot;, c.skipped)
+    }
+
+    fun MutableMap&lt;String, ForensicValue&gt;.limitations(prefix: String, notes: List&lt;LimitationNote&gt;) {
+        notes.forEachIndexed { i, n -&gt;
+            this[&quot;$prefix.limitation.$i&quot;] = ForensicValue.Text(
+                &quot;${n.code}: ${n.message}&quot;,
+                if (n.affectsConclusion) EvidenceLabel.INCONCLUSIVE else EvidenceLabel.DIRECTLY_CALCULATED
+            )
+        }
+    }
+}
+
+/** Identity of an engine, printed in the report so results are traceable. */
+data class EngineDescriptor(
+    val engineId: String,
+    val displayName: String,
+    val version: String
+)
+
+/** Every analysis module implements this. */
+interface ForensicEngine {
+    val descriptor: EngineDescriptor
+    fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt;
+}
+</code></pre>
+<hr/>
+<h2>50. <code>contracts/ForensicImageInput.kt</code> (authoritative replacement)</h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.contracts
+
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+
+/**
+ * PHOTO DNA — the single input object every engine receives.
+ *
+ * Contract.
+ *   - [nativeLuma], [nativeRed], [nativeGreen], [nativeBlue] are 1:1 with the
+ *     encoded raster. No engine is allowed to analyse a downsampled buffer;
+ *     [PixelBufferRegistry.requireNative] enforces it at run time.
+ *   - [nativeWidth] / [nativeHeight] are the ENCODED dimensions. Display
+ *     orientation, crop and decoded-buffer size are separate concepts and are
+ *     never substituted here.
+ *   - [fileBytes] is the untouched container, used by bitstream engines only.
+ */
+data class ForensicImageInput(
+    val codec: ImageCodec,
+    val nativeWidth: Int,
+    val nativeHeight: Int,
+    val nativeLuma: FloatPlane,
+    val nativeRed: FloatPlane,
+    val nativeGreen: FloatPlane,
+    val nativeBlue: FloatPlane,
+    val registry: PixelBufferRegistry,
+    val containerValues: Map&lt;String, ForensicValue&gt; = emptyMap(),
+    val fileBytes: ByteArray? = null,
+    /** IJG-equivalent quality estimated from DQT, when the container is JPEG. */
+    val estimatedJpegQuality: Int? = null,
+    /** True when the raster was reconstructed by tiled native region decoding. */
+    val decodedByRegionTiling: Boolean = false
+) {
+    init {
+        require(nativeWidth &gt; 0 &amp;&amp; nativeHeight &gt; 0) {
+            &quot;native dimensions must be positive, were ${nativeWidth}x$nativeHeight&quot;
+        }
+        require(nativeLuma.width == nativeWidth &amp;&amp; nativeLuma.height == nativeHeight) {
+            &quot;luma plane ${nativeLuma.width}x${nativeLuma.height} != native ${nativeWidth}x$nativeHeight&quot;
+        }
+    }
+
+    val nativePixelCount: Long get() = nativeWidth.toLong() * nativeHeight.toLong()
+
+    override fun equals(other: Any?): Boolean = this === other
+
+    override fun hashCode(): Int = System.identityHashCode(this)
+}
+</code></pre>
+<hr/>
+<h2>51. <code>dsp/PixelGeometry.kt</code> (authoritative replacement of the 2A-1 geometry half)</h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.dsp
+
+/**
+ * PHOTO DNA — pixel buffer identity and tile geometry.
+ *
+ * The registry exists to make one fraud impossible: an engine reporting a
+ * full-resolution measurement while actually reading a preview buffer. A plane
+ * carries a descriptor, the descriptor names a registered buffer, and an engine
+ * that needs 1:1 data calls [PixelBufferRegistry.requireNative], which throws
+ * when the buffer was derived by any scaling step.
+ */
+
+/** Identity and scale of the buffer a plane came from. */
+data class PlaneDescriptor(
+    val bufferId: String,
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val scaleX: Double,
+    val scaleY: Double,
+    val offsetX: Int,
+    val offsetY: Int,
+    val isNativeScale: Boolean
+) {
+    /** Maps a plane x coordinate back to the encoded raster. */
+    fun toSourceX(x: Int): Double = offsetX + x / scaleX
+
+    /** Maps a plane y coordinate back to the encoded raster. */
+    fun toSourceY(y: Int): Double = offsetY + y / scaleY
+
+    companion object {
+        fun native(bufferId: String, width: Int, height: Int): PlaneDescriptor =
+            PlaneDescriptor(bufferId, width, height, 1.0, 1.0, 0, 0, true)
+
+        fun derived(
+            bufferId: String, sourceWidth: Int, sourceHeight: Int,
+            scaleX: Double, scaleY: Double, offsetX: Int = 0, offsetY: Int = 0
+        ): PlaneDescriptor =
+            PlaneDescriptor(bufferId, sourceWidth, sourceHeight, scaleX, scaleY, offsetX, offsetY, false)
+    }
+}
+
+/** A single-channel float image. Values are in sample units, typically 0..255. */
+class FloatPlane(
+    val data: FloatArray,
+    val width: Int,
+    val height: Int,
+    val descriptor: PlaneDescriptor
+) {
+    init {
+        require(width &gt; 0 &amp;&amp; height &gt; 0) { &quot;plane must be non-empty, was ${width}x$height&quot; }
+        require(data.size == width * height) {
+            &quot;data size ${data.size} != ${width}x$height&quot;
+        }
+    }
+
+    operator fun get(x: Int, y: Int): Float = data[y * width + x]
+
+    operator fun set(x: Int, y: Int, v: Float) { data[y * width + x] = v }
+
+    fun getClamped(x: Int, y: Int): Float =
+        data[y.coerceIn(0, height - 1) * width + x.coerceIn(0, width - 1)]
+
+    fun copy(): FloatPlane = FloatPlane(data.copyOf(), width, height, descriptor)
+
+    /** Crops without rescaling; the result stays native if the source was native. */
+    fun crop(x0: Int, y0: Int, w: Int, h: Int): FloatPlane {
+        require(x0 &gt;= 0 &amp;&amp; y0 &gt;= 0 &amp;&amp; w &gt; 0 &amp;&amp; h &gt; 0 &amp;&amp; x0 + w &lt;= width &amp;&amp; y0 + h &lt;= height) {
+            &quot;crop ($x0,$y0,$w,$h) out of ${width}x$height&quot;
+        }
+        val out = FloatArray(w * h)
+        for (y in 0 until h) {
+            System.arraycopy(data, (y0 + y) * width + x0, out, y * w, w)
+        }
+        val d = descriptor.copy(offsetX = descriptor.offsetX + x0, offsetY = descriptor.offsetY + y0)
+        return FloatPlane(out, w, h, d)
+    }
+
+    fun mean(): Double {
+        var s = 0.0
+        for (v in data) s += v
+        return s / data.size
+    }
+}
+
+/**
+ * Registry of pixel buffers. Register a buffer once, then every plane that
+ * claims to be native must name a buffer registered as native.
+ */
+class PixelBufferRegistry {
+
+    data class Entry(val bufferId: String, val width: Int, val height: Int, val native: Boolean)
+
+    private val entries = LinkedHashMap&lt;String, Entry&gt;()
+
+    fun registerNative(bufferId: String, width: Int, height: Int): Entry {
+        require(bufferId.isNotBlank()) { &quot;bufferId must not be blank&quot; }
+        val e = Entry(bufferId, width, height, true)
+        entries[bufferId] = e
+        return e
+    }
+
+    fun registerDerived(bufferId: String, width: Int, height: Int): Entry {
+        require(bufferId.isNotBlank()) { &quot;bufferId must not be blank&quot; }
+        val e = Entry(bufferId, width, height, false)
+        entries[bufferId] = e
+        return e
+    }
+
+    fun isNative(bufferId: String): Boolean = entries[bufferId]?.native == true
+
+    fun entryOf(bufferId: String): Entry? = entries[bufferId]
+
+    fun all(): List&lt;Entry&gt; = entries.values.toList()
+
+    /**
+     * Throws when [plane] is not backed by a registered native buffer.
+     * Engines that publish 1:1 claims call this first, so a false claim is a
+     * crash in a unit test rather than a wrong sentence in a report.
+     */
+    fun requireNative(plane: FloatPlane, engineId: String) {
+        val id = plane.descriptor.bufferId
+        val e = entries[id]
+            ?: throw IllegalStateException(&quot;$engineId: buffer &#x27;$id&#x27; was never registered&quot;)
+        if (!e.native || !plane.descriptor.isNativeScale) {
+            throw IllegalStateException(
+                &quot;$engineId: buffer &#x27;$id&#x27; is not 1:1 native (scale &quot; +
+                    &quot;${plane.descriptor.scaleX}x${plane.descriptor.scaleY}); &quot; +
+                    &quot;full-resolution claims are refused&quot;
+            )
+        }
+    }
+}
+
+/**
+ * Non-overlapping core tiles with an optional analysis halo.
+ * Core tiles partition the image exactly, so coverage arithmetic is trivial;
+ * the halo only widens the read window for filters that need context.
+ */
+class TileGrid(
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val coreSize: Int,
+    val halo: Int
+) {
+    init {
+        require(imageWidth &gt; 0 &amp;&amp; imageHeight &gt; 0) { &quot;image must be non-empty&quot; }
+        require(coreSize &gt; 0) { &quot;coreSize must be positive&quot; }
+        require(halo &gt;= 0) { &quot;halo must be non-negative&quot; }
+    }
+
+    data class Bounds(
+        val tileX: Int, val tileY: Int, val index: Int,
+        val coreX: Int, val coreY: Int, val coreW: Int, val coreH: Int,
+        val readX: Int, val readY: Int, val readW: Int, val readH: Int
+    ) {
+        val centerXNorm: Double get() = (coreX + coreW / 2.0)
+        val centerYNorm: Double get() = (coreY + coreH / 2.0)
+    }
+
+    val cols: Int = (imageWidth + coreSize - 1) / coreSize
+    val rows: Int = (imageHeight + coreSize - 1) / coreSize
+    val tileCount: Int get() = cols * rows
+
+    fun boundsOf(tx: Int, ty: Int): Bounds {
+        require(tx in 0 until cols &amp;&amp; ty in 0 until rows) { &quot;tile ($tx,$ty) out of ${cols}x$rows&quot; }
+        val cx = tx * coreSize
+        val cy = ty * coreSize
+        val cw = minOf(coreSize, imageWidth - cx)
+        val ch = minOf(coreSize, imageHeight - cy)
+        val rx = (cx - halo).coerceAtLeast(0)
+        val ry = (cy - halo).coerceAtLeast(0)
+        val rx2 = (cx + cw + halo).coerceAtMost(imageWidth)
+        val ry2 = (cy + ch + halo).coerceAtMost(imageHeight)
+        return Bounds(tx, ty, ty * cols + tx, cx, cy, cw, ch, rx, ry, rx2 - rx, ry2 - ry)
+    }
+
+    fun boundsOf(index: Int): Bounds = boundsOf(index % cols, index / cols)
+
+    fun forEach(action: (Bounds) -&gt; Unit) {
+        for (ty in 0 until rows) for (tx in 0 until cols) action(boundsOf(tx, ty))
+    }
+}
+</code></pre>
+<hr/>
+<h2>52. <code>dsp/PlaneFactory.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.dsp
+
+/**
+ * PHOTO DNA — builds native FloatPlanes straight from an ARGB_8888 raster.
+ *
+ * Deliberately independent of ImagePlanes so the Part 4 engines have no
+ * dependency on the Part 2A facade. Luminance uses Rec. 601 because the JPEG
+ * pipeline this module inspects is itself Rec. 601; using a different matrix
+ * here would mis-state block-boundary energy.
+ */
+object PlaneFactory {
+
+    const val LUMA_R = 0.299
+    const val LUMA_G = 0.587
+    const val LUMA_B = 0.114
+
+    data class Rgb(
+        val red: FloatPlane,
+        val green: FloatPlane,
+        val blue: FloatPlane,
+        val luma: FloatPlane
+    )
+
+    /**
+     * Splits [argb] (row-major, 0xAARRGGBB) into four native planes and
+     * registers [bufferId] as a native buffer in [registry].
+     */
+    fun fromArgb(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        registry: PixelBufferRegistry,
+        bufferId: String
+    ): Rgb {
+        require(argb.size == width * height) {
+            &quot;argb size ${argb.size} != ${width}x$height&quot;
+        }
+        registry.registerNative(bufferId, width, height)
+        val d = PlaneDescriptor.native(bufferId, width, height)
+        val r = FloatArray(width * height)
+        val g = FloatArray(width * height)
+        val b = FloatArray(width * height)
+        val y = FloatArray(width * height)
+        for (i in argb.indices) {
+            val p = argb[i]
+            val rv = ((p shr 16) and 0xFF).toFloat()
+            val gv = ((p shr 8) and 0xFF).toFloat()
+            val bv = (p and 0xFF).toFloat()
+            r[i] = rv; g[i] = gv; b[i] = bv
+            y[i] = (LUMA_R * rv + LUMA_G * gv + LUMA_B * bv).toFloat()
+        }
+        return Rgb(
+            FloatPlane(r, width, height, d),
+            FloatPlane(g, width, height, d),
+            FloatPlane(b, width, height, d),
+            FloatPlane(y, width, height, d)
+        )
+    }
+
+    /** Builds a luma-only native plane; used by the test tree and by PRNU. */
+    fun lumaFrom(data: FloatArray, width: Int, height: Int, registry: PixelBufferRegistry, bufferId: String): FloatPlane {
+        require(data.size == width * height) { &quot;data size ${data.size} != ${width}x$height&quot; }
+        registry.registerNative(bufferId, width, height)
+        return FloatPlane(data, width, height, PlaneDescriptor.native(bufferId, width, height))
+    }
+
+    /** 4-neighbour Laplacian high-pass residual; the common first step of several engines. */
+    fun laplacianResidual(p: FloatPlane): FloatArray {
+        val out = FloatArray(p.width * p.height)
+        for (y in 0 until p.height) {
+            for (x in 0 until p.width) {
+                val c = p.getClamped(x, y)
+                val s = p.getClamped(x - 1, y) + p.getClamped(x + 1, y) +
+                    p.getClamped(x, y - 1) + p.getClamped(x, y + 1)
+                out[y * p.width + x] = c - 0.25f * s
+            }
+        }
+        return out
+    }
+}
+</code></pre>
+<hr/>
+<h2>53. <code>dsp/BlockDct.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.dsp
+
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * PHOTO DNA — 8x8 forward/inverse DCT-II, the standard Annex K quantisation
+ * tables, and a generic NxN DCT-II used by the perceptual hash.
+ *
+ * The 8x8 pair is exact enough to simulate a JPEG requantisation round trip in
+ * pure Kotlin, which is what the ghost and ELA engines need. It is a reference
+ * implementation, not a fast one: O(8) per output sample, separable, with a
+ * precomputed cosine table. On a 12 MP image a full round trip is roughly
+ * 190k blocks, which runs in a few hundred milliseconds on a modern phone and
+ * is only ever executed on the ROI set, never on every tile of every quality.
+ */
+object BlockDct {
+
+    private val COS8: Array&lt;DoubleArray&gt; = Array(8) { u -&gt;
+        DoubleArray(8) { x -&gt; cos((2 * x + 1) * u * PI / 16.0) }
+    }
+    private val C8: DoubleArray = DoubleArray(8) { if (it == 0) 1.0 / sqrt(2.0) else 1.0 }
+
+    /** ITU-T T.81 Annex K.1 luminance quantisation table at quality 50. */
+    val LUMA_Q50: IntArray = intArrayOf(
+        16, 11, 10, 16, 24, 40, 51, 61,
+        12, 12, 14, 19, 26, 58, 60, 55,
+        14, 13, 16, 24, 40, 57, 69, 56,
+        14, 17, 22, 29, 51, 87, 80, 62,
+        18, 22, 37, 56, 68, 109, 103, 77,
+        24, 35, 55, 64, 81, 104, 113, 92,
+        49, 64, 78, 87, 103, 121, 120, 101,
+        72, 92, 95, 98, 112, 100, 103, 99
+    )
+
+    /** ITU-T T.81 Annex K.1 chrominance table at quality 50. */
+    val CHROMA_Q50: IntArray = intArrayOf(
+        17, 18, 24, 47, 99, 99, 99, 99,
+        18, 21, 26, 66, 99, 99, 99, 99,
+        24, 26, 56, 99, 99, 99, 99, 99,
+        47, 66, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99
+    )
+
+    /** IJG scaling of a base table to a quality in 1..100. */
+    fun scaleTable(base: IntArray, quality: Int): IntArray {
+        require(base.size == 64) { &quot;base table must have 64 entries&quot; }
+        val q = quality.coerceIn(1, 100)
+        val scale = if (q &lt; 50) 5000 / q else 200 - 2 * q
+        return IntArray(64) { ((base[it] * scale + 50) / 100).coerceIn(1, 255) }
+    }
+
+    /** In-place-free forward DCT of one level-shifted 8x8 block. */
+    fun fdct8(block: DoubleArray, out: DoubleArray) {
+        require(block.size &gt;= 64 &amp;&amp; out.size &gt;= 64) { &quot;blocks must hold 64 samples&quot; }
+        val tmp = DoubleArray(64)
+        for (y in 0 until 8) {
+            val row = y * 8
+            for (u in 0 until 8) {
+                var s = 0.0
+                val cu = COS8[u]
+                for (x in 0 until 8) s += block[row + x] * cu[x]
+                tmp[row + u] = 0.5 * C8[u] * s
+            }
+        }
+        for (u in 0 until 8) {
+            for (v in 0 until 8) {
+                var s = 0.0
+                val cv = COS8[v]
+                for (y in 0 until 8) s += tmp[y * 8 + u] * cv[y]
+                out[v * 8 + u] = 0.5 * C8[v] * s
+            }
+        }
+    }
+
+    /** Inverse of [fdct8]. */
+    fun idct8(coeff: DoubleArray, out: DoubleArray) {
+        require(coeff.size &gt;= 64 &amp;&amp; out.size &gt;= 64) { &quot;blocks must hold 64 samples&quot; }
+        val tmp = DoubleArray(64)
+        for (v in 0 until 8) {
+            for (x in 0 until 8) {
+                var s = 0.0
+                for (u in 0 until 8) s += 0.5 * C8[u] * coeff[v * 8 + u] * COS8[u][x]
+                tmp[v * 8 + x] = s
+            }
+        }
+        for (x in 0 until 8) {
+            for (y in 0 until 8) {
+                var s = 0.0
+                for (v in 0 until 8) s += 0.5 * C8[v] * tmp[v * 8 + x] * COS8[v][y]
+                out[y * 8 + x] = s
+            }
+        }
+    }
+
+    /**
+     * Simulates one JPEG requantisation of a luminance region: level shift,
+     * FDCT, quantise with [table], dequantise, IDCT, clamp. Blocks are taken
+     * on the 8x8 grid of the region origin, so the caller must pass an
+     * 8-aligned origin for the result to mean anything.
+     *
+     * Returns a new array the same size as the region.
+     */
+    fun requantizeLuma(
+        src: FloatPlane,
+        x0: Int, y0: Int, w: Int, h: Int,
+        table: IntArray
+    ): FloatArray {
+        require(table.size == 64) { &quot;table must have 64 entries&quot; }
+        require(x0 &gt;= 0 &amp;&amp; y0 &gt;= 0 &amp;&amp; w &gt; 0 &amp;&amp; h &gt; 0 &amp;&amp; x0 + w &lt;= src.width &amp;&amp; y0 + h &lt;= src.height) {
+            &quot;region ($x0,$y0,$w,$h) out of ${src.width}x${src.height}&quot;
+        }
+        val out = FloatArray(w * h)
+        val block = DoubleArray(64)
+        val coeff = DoubleArray(64)
+        val rec = DoubleArray(64)
+        var by = 0
+        while (by &lt; h) {
+            var bx = 0
+            while (bx &lt; w) {
+                for (y in 0 until 8) {
+                    for (x in 0 until 8) {
+                        val sx = (x0 + bx + x).coerceAtMost(src.width - 1)
+                        val sy = (y0 + by + y).coerceAtMost(src.height - 1)
+                        block[y * 8 + x] = src[sx, sy].toDouble() - 128.0
+                    }
+                }
+                fdct8(block, coeff)
+                for (i in 0 until 64) {
+                    val q = table[i].toDouble()
+                    coeff[i] = (coeff[i] / q).roundToInt().toDouble() * q
+                }
+                idct8(coeff, rec)
+                for (y in 0 until 8) {
+                    val oy = by + y
+                    if (oy &gt;= h) break
+                    for (x in 0 until 8) {
+                        val ox = bx + x
+                        if (ox &gt;= w) break
+                        out[oy * w + ox] = (rec[y * 8 + x] + 128.0).coerceIn(0.0, 255.0).toFloat()
+                    }
+                }
+                bx += 8
+            }
+            by += 8
+        }
+        return out
+    }
+
+    /** Generic NxN DCT-II, row-major, used by the perceptual hash. */
+    fun dctNxN(input: DoubleArray, n: Int): DoubleArray {
+        require(n &gt; 1 &amp;&amp; input.size == n * n) { &quot;input must be ${n}x$n&quot; }
+        val cosTab = Array(n) { u -&gt; DoubleArray(n) { x -&gt; cos((2 * x + 1) * u * PI / (2.0 * n)) } }
+        val cu = DoubleArray(n) { if (it == 0) sqrt(1.0 / n) else sqrt(2.0 / n) }
+        val tmp = DoubleArray(n * n)
+        for (y in 0 until n) for (u in 0 until n) {
+            var s = 0.0
+            for (x in 0 until n) s += input[y * n + x] * cosTab[u][x]
+            tmp[y * n + u] = cu[u] * s
+        }
+        val out = DoubleArray(n * n)
+        for (u in 0 until n) for (v in 0 until n) {
+            var s = 0.0
+            for (y in 0 until n) s += tmp[y * n + u] * cosTab[v][y]
+            out[v * n + u] = cu[v] * s
+        }
+        return out
+    }
+}
+</code></pre>
+<hr/>
+<h2>54. <code>engines/JpegGridPhaseEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.EngineDescriptor
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import com.example.armyalfa.photodna.contracts.Values.cat
+import com.example.armyalfa.photodna.contracts.Values.count
+import com.example.armyalfa.photodna.contracts.Values.coverage
+import com.example.armyalfa.photodna.contracts.Values.limitations
+import com.example.armyalfa.photodna.contracts.Values.num
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.dsp.RobustStatistics
+import com.example.armyalfa.photodna.dsp.TileGrid
+import kotlin.math.abs
+
+/**
+ * PHOTO DNA — per-tile 8x8 blocking-grid phase (64-phase BAG analysis).
+ *
+ * Method. A JPEG leaves a weak discontinuity at every 8-sample boundary. For
+ * each candidate horizontal phase s in 0..7 we average the absolute first
+ * difference across columns x where x mod 8 == s, and likewise for rows. The
+ * true phase is the argmax, and its strength is a robust z-score against the
+ * other seven phases, so a tile with no blocking at all scores near zero
+ * instead of picking a phase at random.
+ *
+ * What a mismatch means. A pasted region that carried its own JPEG history is
+ * almost never re-aligned to the host&#x27;s 8x8 lattice, so its local phase differs
+ * from the global phase. That is one of the few cues that localises a paste
+ * without any assumption about content.
+ *
+ * What it cannot do. A single global recompression after the paste can erase
+ * the local phase; a paste that happens to land on an 8-aligned offset is
+ * invisible to this test; and strong periodic texture at period 8 (window
+ * blinds, fabric weave) can dominate a tile. All three are reported.
+ */
+class JpegGridPhaseEngine(private val config: Config = Config()) : ForensicEngine {
+
+    data class Config(
+        val tileSize: Int = 128,
+        /** Minimum robust z for a tile&#x27;s phase estimate to be trusted at all. */
+        val minPhaseZ: Double = 3.0,
+        /** Minimum fraction of tiles that must be confident before a global phase exists. */
+        val minConfidentTileFraction: Double = 0.25,
+        /** Minimum number of mismatching tiles forming one cluster. */
+        val minMismatchCluster: Int = 3,
+        /** A tile is excluded when its mean absolute gradient is below this (flat). */
+        val minTileActivity: Double = 1.5
+    )
+
+    enum class Verdict { LOCAL_PHASE_MISMATCH, SINGLE_GRID_PHASE, INCONCLUSIVE, UNSUPPORTED }
+
+    data class TilePhase(
+        val index: Int, val tileX: Int, val tileY: Int,
+        val phaseX: Int, val phaseY: Int,
+        val zX: Double, val zY: Double,
+        val confident: Boolean, val evaluated: Boolean,
+        val mismatch: Boolean
+    )
+
+    data class Result(
+        val verdict: Verdict,
+        val state: ExecutionState,
+        val globalPhaseX: Int?,
+        val globalPhaseY: Int?,
+        val globalStrength: Double?,
+        val tiles: List&lt;TilePhase&gt;,
+        val grid: TileGrid?,
+        val mismatchTileCount: Int,
+        val largestMismatchCluster: Int,
+        val coverage: CoverageRecord,
+        val limitations: List&lt;LimitationNote&gt;
+    )
+
+    override val descriptor = EngineDescriptor(
+        &quot;compression.grid_phase.v1&quot;, &quot;JPEG 8x8 grid phase (BAG)&quot;, &quot;1.0.0&quot;
+    )
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        if (!input.codec.isJpeg) {
+            val m = LinkedHashMap&lt;String, ForensicValue&gt;()
+            m.cat(&quot;grid.verdict&quot;, &quot;UNSUPPORTED&quot;, EvidenceLabel.UNSUPPORTED)
+            m.limitations(&quot;grid&quot;, listOf(
+                LimitationNote(
+                    &quot;GRID_NOT_JPEG&quot;,
+                    &quot;8x8 blocking-grid phase is defined only for block-DCT codecs; &quot; +
+                        &quot;container is ${input.codec}.&quot;,
+                    false
+                )
+            ))
+            m.coverage(&quot;grid&quot;, CoverageRecord.NONE)
+            return m
+        }
+        val r = analyzePlane(input.nativeLuma, input.registry)
+        return toValues(r)
+    }
+
+    fun analyzePlane(plane: FloatPlane, registry: PixelBufferRegistry): Result {
+        registry.requireNative(plane, descriptor.engineId)
+        val limits = ArrayList&lt;LimitationNote&gt;()
+
+        if (plane.width &lt; config.tileSize || plane.height &lt; config.tileSize) {
+            limits.add(LimitationNote(
+                &quot;GRID_IMAGE_TOO_SMALL&quot;,
+                &quot;Raster ${plane.width}x${plane.height} is smaller than one ${config.tileSize}px tile.&quot;,
+                true
+            ))
+            return Result(Verdict.INCONCLUSIVE, ExecutionState.INSUFFICIENT_DATA, null, null, null,
+                emptyList(), null, 0, 0, CoverageRecord.NONE, limits)
+        }
+
+        val grid = TileGrid(plane.width, plane.height, config.tileSize, halo = 0)
+        val tiles = ArrayList&lt;TilePhase&gt;(grid.tileCount)
+        var evaluated = 0L
+
+        for (i in 0 until grid.tileCount) {
+            val b = grid.boundsOf(i)
+            if (b.coreW &lt; 32 || b.coreH &lt; 32) {
+                tiles.add(TilePhase(i, b.tileX, b.tileY, -1, -1, 0.0, 0.0, false, false, false))
+                continue
+            }
+            val activity = meanAbsGradient(plane, b.coreX, b.coreY, b.coreW, b.coreH)
+            if (activity &lt; config.minTileActivity) {
+                tiles.add(TilePhase(i, b.tileX, b.tileY, -1, -1, 0.0, 0.0, false, false, false))
+                continue
+            }
+            val hx = horizontalPhaseProfile(plane, b.coreX, b.coreY, b.coreW, b.coreH)
+            val vy = verticalPhaseProfile(plane, b.coreX, b.coreY, b.coreW, b.coreH)
+            val px = argMax(hx)
+            val py = argMax(vy)
+            val zx = robustZ(hx, px)
+            val zy = robustZ(vy, py)
+            // The absolute phase index must be expressed in image coordinates,
+            // not tile coordinates, or every tile would appear shifted.
+            val absPx = (px + b.coreX) % 8
+            val absPy = (py + b.coreY) % 8
+            val confident = zx &gt;= config.minPhaseZ &amp;&amp; zy &gt;= config.minPhaseZ
+            tiles.add(TilePhase(i, b.tileX, b.tileY, absPx, absPy, zx, zy, confident, true, false))
+            evaluated++
+        }
+
+        val coverage = CoverageRecord.of(grid.tileCount.toLong(), evaluated)
+        val confidentTiles = tiles.filter { it.confident }
+        val confidentFraction = if (grid.tileCount == 0) 0.0 else confidentTiles.size.toDouble() / grid.tileCount
+
+        if (confidentFraction &lt; config.minConfidentTileFraction) {
+            limits.add(LimitationNote(
+                &quot;GRID_NO_GLOBAL_PHASE&quot;,
+                &quot;Only ${confidentTiles.size} of ${grid.tileCount} tiles produced a confident 8x8 &quot; +
+                    &quot;phase (${&quot;%.0f&quot;.format(confidentFraction * 100)}%). The image is either &quot; +
+                    &quot;heavily smoothed, rescaled after compression, or not block-coded in this raster.&quot;,
+                true
+            ))
+            return Result(Verdict.INCONCLUSIVE, ExecutionState.INCONCLUSIVE, null, null, null,
+                tiles, grid, 0, 0, coverage, limits)
+        }
+
+        val gx = modeOf(confidentTiles.map { it.phaseX })
+        val gy = modeOf(confidentTiles.map { it.phaseY })
+        val strength = RobustStatistics.median(
+            confidentTiles.map { minOf(it.zX, it.zY) }.toDoubleArray()
+        ) ?: 0.0
+
+        val marked = tiles.map { t -&gt;
+            val mism = t.confident &amp;&amp; (t.phaseX != gx || t.phaseY != gy)
+            t.copy(mismatch = mism)
+        }
+        val mismatchCount = marked.count { it.mismatch }
+        val cluster = largestCluster(marked, grid)
+
+        if (mismatchCount &gt; 0 &amp;&amp; cluster &gt;= config.minMismatchCluster) {
+            limits.add(LimitationNote(
+                &quot;GRID_PHASE_ALTERNATIVES&quot;,
+                &quot;A local 8x8 phase differing from the global phase is consistent with a pasted &quot; +
+                    &quot;region, but also with a crop that was re-saved, a lens-correction warp, or &quot; +
+                    &quot;period-8 texture. Corroboration by a second cue is required.&quot;,
+                false
+            ))
+            return Result(Verdict.LOCAL_PHASE_MISMATCH, ExecutionState.COMPLETE, gx, gy, strength,
+                marked, grid, mismatchCount, cluster, coverage, limits)
+        }
+
+        if (mismatchCount &gt; 0) {
+            limits.add(LimitationNote(
+                &quot;GRID_ISOLATED_MISMATCH&quot;,
+                &quot;$mismatchCount isolated tiles disagree with the global phase but the largest &quot; +
+                    &quot;connected cluster is $cluster tile(s), below the ${config.minMismatchCluster} &quot; +
+                    &quot;required; treated as noise.&quot;,
+                false
+            ))
+        }
+        return Result(Verdict.SINGLE_GRID_PHASE, ExecutionState.COMPLETE, gx, gy, strength,
+            marked, grid, mismatchCount, cluster, coverage, limits)
+    }
+
+    private fun toValues(r: Result): Map&lt;String, ForensicValue&gt; {
+        val m = LinkedHashMap&lt;String, ForensicValue&gt;()
+        m.cat(&quot;grid.verdict&quot;, r.verdict.name, when (r.verdict) {
+            Verdict.LOCAL_PHASE_MISMATCH -&gt; EvidenceLabel.SUPPORTED
+            Verdict.SINGLE_GRID_PHASE -&gt; EvidenceLabel.SUPPORTED
+            Verdict.INCONCLUSIVE -&gt; EvidenceLabel.INCONCLUSIVE
+            Verdict.UNSUPPORTED -&gt; EvidenceLabel.UNSUPPORTED
+        })
+        m.cat(&quot;grid.state&quot;, r.state.name, EvidenceLabel.DIRECTLY_CALCULATED)
+        r.globalPhaseX?.let { m.count(&quot;grid.globalPhaseX&quot;) }
+        r.globalPhaseY?.let { m.count(&quot;grid.globalPhaseY&quot;, it.toLong()) }
+        r.globalStrength?.let { m.num(&quot;grid.globalStrengthZ&quot;, it, &quot;robust-z&quot;, EvidenceLabel.STATISTICALLY_INFERRED) }
+        m.count(&quot;grid.mismatchTileCount&quot;, r.mismatchTileCount.toLong())
+        m.count(&quot;grid.largestMismatchCluster&quot;, r.largestMismatchCluster.toLong())
+        m.coverage(&quot;grid&quot;, r.coverage)
+        r.tiles.forEach { t -&gt;
+            if (t.mismatch) {
+                val p = &quot;grid.tile.${t.index}&quot;
+                m.count(&quot;$p.x&quot;, t.tileX.toLong())
+                m.count(&quot;$p.y&quot;, t.tileY.toLong())
+                m.count(&quot;$p.phaseX&quot;, t.phaseX.toLong())
+                m.count(&quot;$p.phaseY&quot;, t.phaseY.toLong())
+                m.num(&quot;$p.zX&quot;, t.zX, &quot;robust-z&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+                m.num(&quot;$p.zY&quot;, t.zY, &quot;robust-z&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+            }
+        }
+        m.limitations(&quot;grid&quot;, r.limitations)
+        return m
+    }
+
+    private fun meanAbsGradient(p: FloatPlane, x0: Int, y0: Int, w: Int, h: Int): Double {
+        var sum = 0.0
+        var n = 0L
+        for (y in y0 + 1 until y0 + h - 1) {
+            for (x in x0 + 1 until x0 + w - 1) {
+                sum += abs(p[x + 1, y] - p[x - 1, y])
+                sum += abs(p[x, y + 1] - p[x, y - 1])
+                n += 2
+            }
+        }
+        return if (n == 0L) 0.0 else sum / n
+    }
+
+    private fun horizontalPhaseProfile(
+        p: FloatPlane,
+        x0: Int,
+        y0: Int,
+        w: Int,
+        h: Int
+    ): DoubleArray {
+        val sum = DoubleArray(8)
+        val count = LongArray(8)
+        for (y in y0 + 1 until y0 + h - 1) {
+            for (x in x0 + 1 until x0 + w - 1) {
+                val phase = (x - x0) and 7
+                val d = abs((p[x, y] - p[x - 1, y]) - (p[x + 1, y] - p[x, y]))
+                sum[phase] += d
+                count[phase]++
+            }
+        }
+        return DoubleArray(8) { i -&gt; if (count[i] == 0L) 0.0 else sum[i] / count[i] }
+    }
+
+    private fun verticalPhaseProfile(
+        p: FloatPlane,
+        x0: Int,
+        y0: Int,
+        w: Int,
+        h: Int
+    ): DoubleArray {
+        val sum = DoubleArray(8)
+        val count = LongArray(8)
+        for (y in y0 + 1 until y0 + h - 1) {
+            for (x in x0 + 1 until x0 + w - 1) {
+                val phase = (y - y0) and 7
+                val d = abs((p[x, y] - p[x, y - 1]) - (p[x, y + 1] - p[x, y]))
+                sum[phase] += d
+                count[phase]++
+            }
+        }
+        return DoubleArray(8) { i -&gt; if (count[i] == 0L) 0.0 else sum[i] / count[i] }
+    }
+
+    private fun robustZ(profile: DoubleArray, peakIndex: Int): Double {
+        val background = DoubleArray(profile.size - 1)
+        var j = 0
+        for (i in profile.indices) if (i != peakIndex) background[j++] = profile[i]
+        val med = RobustStatistics.median(background) ?: return 0.0
+        val sigma = RobustStatistics.madSigma(background) ?: return 0.0
+        return ((profile[peakIndex] - med) / sigma).coerceAtLeast(0.0)
+    }
+
+    private fun argMax(a: DoubleArray): Int {
+        var best = 0
+        for (i in 1 until a.size) if (a[i] &gt; a[best]) best = i
+        return best
+    }
+
+    private fun modeOf(values: List&lt;Int&gt;): Int {
+        val counts = IntArray(8)
+        values.forEach { if (it in 0..7) counts[it]++ }
+        var best = 0
+        for (i in 1..7) if (counts[i] &gt; counts[best]) best = i
+        return best
+    }
+
+    private fun largestCluster(tiles: List&lt;TilePhase&gt;, grid: TileGrid): Int {
+        val seen = BooleanArray(grid.tileCount)
+        var largest = 0
+        val queue = IntArray(grid.tileCount)
+        for (start in tiles.indices) {
+            if (seen[start] || !tiles[start].mismatch) continue
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            seen[start] = true
+            var size = 0
+            while (head &lt; tail) {
+                val i = queue[head++]
+                size++
+                val x = i % grid.cols
+                val y = i / grid.cols
+                val neighbours = intArrayOf(
+                    if (x &gt; 0) i - 1 else -1,
+                    if (x + 1 &lt; grid.cols) i + 1 else -1,
+                    if (y &gt; 0) i - grid.cols else -1,
+                    if (y + 1 &lt; grid.rows) i + grid.cols else -1
+                )
+                for (n in neighbours) {
+                    if (n &gt;= 0 &amp;&amp; !seen[n] &amp;&amp; tiles[n].mismatch) {
+                        seen[n] = true
+                        queue[tail++] = n
+                    }
+                }
+            }
+            if (size &gt; largest) largest = size
+        }
+        return largest
+    }
+}
+</code></pre>
+<hr/>
+<h2>55. <code>engines/JpegGhostEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.EngineDescriptor
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ExecutionState
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import com.example.armyalfa.photodna.contracts.Values.cat
+import com.example.armyalfa.photodna.contracts.Values.count
+import com.example.armyalfa.photodna.contracts.Values.coverage
+import com.example.armyalfa.photodna.contracts.Values.limitations
+import com.example.armyalfa.photodna.contracts.Values.num
+import com.example.armyalfa.photodna.dsp.BlockDct
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.dsp.RobustStatistics
+import com.example.armyalfa.photodna.dsp.TileGrid
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+/**
+ * JPEG multi-quality ghost screening. Each native tile is requantised at
+ * candidate IJG-equivalent qualities. A tile whose minimum-error quality is
+ * materially different from the frame consensus is a local compression-history
+ * cue, not proof of editing.
+ */
+class JpegGhostEngine(private val config: Config = Config()) : ForensicEngine {
+
+    data class Config(
+        val tileSize: Int = 128,
+        val qualities: IntArray = intArrayOf(50, 55, 60, 65, 70, 75, 80, 85, 90, 92, 94, 96),
+        val minActivity: Double = 2.0,
+        val minQualityDifference: Int = 10,
+        val minClusterTiles: Int = 3,
+        val maxTiles: Int = 1024
+    )
+
+    enum class Verdict { LOCAL_GHOST_MISMATCH, CONSISTENT_COMPRESSION, INCONCLUSIVE, UNSUPPORTED }
+
+    data class TileGhost(
+        val index: Int,
+        val tileX: Int,
+        val tileY: Int,
+        val bestQuality: Int,
+        val minimumRmse: Double,
+        val contrast: Double,
+        val evaluated: Boolean,
+        val mismatch: Boolean
+    )
+
+    data class Result(
+        val verdict: Verdict,
+        val state: ExecutionState,
+        val consensusQuality: Int?,
+        val mismatchCount: Int,
+        val largestCluster: Int,
+        val tiles: List&lt;TileGhost&gt;,
+        val grid: TileGrid?,
+        val coverage: CoverageRecord,
+        val limitations: List&lt;LimitationNote&gt;
+    )
+
+    override val descriptor = EngineDescriptor(
+        &quot;compression.jpeg_ghost.v1&quot;,
+        &quot;JPEG multi-quality ghost sweep&quot;,
+        &quot;1.0.0&quot;
+    )
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        if (!input.codec.isJpeg) {
+            return linkedMapOf(
+                &quot;ghost.verdict&quot; to ForensicValue.Categorical(&quot;UNSUPPORTED&quot;, EvidenceLabel.UNSUPPORTED),
+                &quot;ghost.state&quot; to ForensicValue.Categorical(
+                    ExecutionState.UNSUPPORTED.name,
+                    EvidenceLabel.DIRECTLY_CALCULATED
+                )
+            )
+        }
+        return toValues(analyzePlane(input.nativeLuma, input.registry))
+    }
+
+    fun analyzePlane(plane: FloatPlane, registry: PixelBufferRegistry): Result {
+        registry.requireNative(plane, descriptor.engineId)
+        val notes = ArrayList&lt;LimitationNote&gt;()
+        if (plane.width &lt; 64 || plane.height &lt; 64) {
+            notes += LimitationNote(
+                &quot;GHOST_IMAGE_TOO_SMALL&quot;,
+                &quot;At least 64x64 native pixels are required.&quot;,
+                true
+            )
+            return Result(
+                Verdict.INCONCLUSIVE,
+                ExecutionState.INSUFFICIENT_DATA,
+                null,
+                0,
+                0,
+                emptyList(),
+                null,
+                CoverageRecord.NONE,
+                notes
+            )
+        }
+
+        var tileSize = config.tileSize
+        var grid = TileGrid(plane.width, plane.height, tileSize, 0)
+        while (grid.tileCount &gt; config.maxTiles) {
+            tileSize *= 2
+            grid = TileGrid(plane.width, plane.height, tileSize, 0)
+        }
+        if (tileSize != config.tileSize) {
+            notes += LimitationNote(
+                &quot;GHOST_TILE_COARSENED&quot;,
+                &quot;Tile size increased to $tileSize px to keep the sweep below ${config.maxTiles} tiles.&quot;,
+                false
+            )
+        }
+
+        val tiles = ArrayList&lt;TileGhost&gt;(grid.tileCount)
+        var evaluated = 0L
+        for (i in 0 until grid.tileCount) {
+            val b = grid.boundsOf(i)
+            val w = b.coreW - b.coreW % 8
+            val h = b.coreH - b.coreH % 8
+            if (w &lt; 64 || h &lt; 64) {
+                tiles += TileGhost(i, b.tileX, b.tileY, -1, 0.0, 0.0, false, false)
+                continue
+            }
+            val activity = gradientActivity(plane, b.coreX, b.coreY, w, h)
+            if (activity &lt; config.minActivity) {
+                tiles += TileGhost(i, b.tileX, b.tileY, -1, 0.0, 0.0, false, false)
+                continue
+            }
+            val errors = DoubleArray(config.qualities.size)
+            for (qIndex in config.qualities.indices) {
+                val q = config.qualities[qIndex]
+                val rec = BlockDct.requantizeLuma(
+                    plane,
+                    b.coreX,
+                    b.coreY,
+                    w,
+                    h,
+                    BlockDct.scaleTable(BlockDct.LUMA_Q50, q)
+                )
+                errors[qIndex] = rmse(plane, b.coreX, b.coreY, w, h, rec)
+            }
+            val bestIndex = errors.indices.minByOrNull { errors[it] } ?: 0
+            val sorted = errors.sorted()
+            val contrast = if (sorted.size &gt; 1 &amp;&amp; sorted[0] &gt; 1e-9) {
+                (sorted[1] - sorted[0]) / sorted[0]
+            } else 0.0
+            tiles += TileGhost(
+                i,
+                b.tileX,
+                b.tileY,
+                config.qualities[bestIndex],
+                errors[bestIndex],
+                contrast,
+                true,
+                false
+            )
+            evaluated++
+        }
+
+        val coverage = CoverageRecord.of(grid.tileCount.toLong(), evaluated)
+        val usable = tiles.filter { it.evaluated }
+        if (usable.size &lt; 4) {
+            notes += LimitationNote(
+                &quot;GHOST_TOO_FEW_TILES&quot;,
+                &quot;Only ${usable.size} textured tiles were available.&quot;,
+                true
+            )
+            return Result(
+                Verdict.INCONCLUSIVE,
+                ExecutionState.INCONCLUSIVE,
+                null,
+                0,
+                0,
+                tiles,
+                grid,
+                coverage,
+                notes
+            )
+        }
+
+        val consensus = RobustStatistics.median(
+            usable.map { it.bestQuality.toDouble() }.toDoubleArray()
+        )!!.toInt()
+        val marked = tiles.map {
+            it.copy(
+                mismatch = it.evaluated &amp;&amp;
+                    abs(it.bestQuality - consensus) &gt;= config.minQualityDifference &amp;&amp;
+                    it.contrast &gt;= 0.02
+            )
+        }
+        val mismatch = marked.count { it.mismatch }
+        val cluster = largestCluster(marked, grid)
+
+        notes += LimitationNote(
+            &quot;GHOST_SCREENING_ONLY&quot;,
+            &quot;Ghost minima depend on content, quantisation-table family, chroma subsampling and prior resizing. &quot; +
+                &quot;A local minimum is a screening cue and requires corroboration.&quot;,
+            false
+        )
+        val verdict = if (cluster &gt;= config.minClusterTiles) {
+            Verdict.LOCAL_GHOST_MISMATCH
+        } else {
+            Verdict.CONSISTENT_COMPRESSION
+        }
+        return Result(
+            verdict,
+            ExecutionState.COMPLETE,
+            consensus,
+            mismatch,
+            cluster,
+            marked,
+            grid,
+            coverage,
+            notes
+        )
+    }
+
+    private fun gradientActivity(p: FloatPlane, x0: Int, y0: Int, w: Int, h: Int): Double {
+        var s = 0.0
+        var n = 0L
+        for (y in y0 + 1 until y0 + h - 1) {
+            for (x in x0 + 1 until x0 + w - 1) {
+                s += abs(p[x + 1, y] - p[x - 1, y])
+                s += abs(p[x, y + 1] - p[x, y - 1])
+                n += 2
+            }
+        }
+        return if (n == 0L) 0.0 else s / n
+    }
+
+    private fun rmse(
+        p: FloatPlane,
+        x0: Int,
+        y0: Int,
+        w: Int,
+        h: Int,
+        rec: FloatArray
+    ): Double {
+        var s = 0.0
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val d = p[x0 + x, y0 + y] - rec[y * w + x]
+                s += d * d
+            }
+        }
+        return sqrt(s / (w.toLong() * h.toLong()).toDouble())
+    }
+
+    private fun largestCluster(tiles: List&lt;TileGhost&gt;, grid: TileGrid): Int {
+        val seen = BooleanArray(grid.tileCount)
+        val queue = IntArray(grid.tileCount)
+        var largest = 0
+        for (start in tiles.indices) {
+            if (seen[start] || !tiles[start].mismatch) continue
+            var head = 0
+            var tail = 0
+            var size = 0
+            queue[tail++] = start
+            seen[start] = true
+            while (head &lt; tail) {
+                val i = queue[head++]
+                size++
+                val x = i % grid.cols
+                val y = i / grid.cols
+                val neighbours = intArrayOf(
+                    if (x &gt; 0) i - 1 else -1,
+                    if (x + 1 &lt; grid.cols) i + 1 else -1,
+                    if (y &gt; 0) i - grid.cols else -1,
+                    if (y + 1 &lt; grid.rows) i + grid.cols else -1
+                )
+                for (n in neighbours) {
+                    if (n &gt;= 0 &amp;&amp; !seen[n] &amp;&amp; tiles[n].mismatch) {
+                        seen[n] = true
+                        queue[tail++] = n
+                    }
+                }
+            }
+            largest = maxOf(largest, size)
+        }
+        return largest
+    }
+
+    private fun toValues(r: Result): Map&lt;String, ForensicValue&gt; {
+        val m = LinkedHashMap&lt;String, ForensicValue&gt;()
+        m.cat(
+            &quot;ghost.verdict&quot;,
+            r.verdict.name,
+            when (r.verdict) {
+                Verdict.LOCAL_GHOST_MISMATCH -&gt; EvidenceLabel.SUPPORTED
+                Verdict.CONSISTENT_COMPRESSION -&gt; EvidenceLabel.SUPPORTED
+                Verdict.INCONCLUSIVE -&gt; EvidenceLabel.INCONCLUSIVE
+                Verdict.UNSUPPORTED -&gt; EvidenceLabel.UNSUPPORTED
+            }
+        )
+        m.cat(&quot;ghost.state&quot;, r.state.name, EvidenceLabel.DIRECTLY_CALCULATED)
+        r.consensusQuality?.let {
+            m.count(&quot;ghost.consensusQuality&quot;, it.toLong(), EvidenceLabel.STATISTICALLY_INFERRED)
+        }
+        m.count(&quot;ghost.mismatchTileCount&quot;, r.mismatchCount.toLong())
+        m.count(&quot;ghost.largestMismatchCluster&quot;, r.largestCluster.toLong())
+        m.coverage(&quot;ghost&quot;, r.coverage)
+        r.tiles.filter { it.mismatch }.forEach {
+            val p = &quot;ghost.tile.${it.index}&quot;
+            m.count(&quot;$p.x&quot;, it.tileX.toLong())
+            m.count(&quot;$p.y&quot;, it.tileY.toLong())
+            m.count(&quot;$p.bestQuality&quot;, it.bestQuality.toLong(), EvidenceLabel.STATISTICALLY_INFERRED)
+            m.num(&quot;$p.rmse&quot;, it.minimumRmse, &quot;luma-level&quot;, EvidenceLabel.DIRECTLY_CALCULATED)
+            m.num(&quot;$p.contrast&quot;, it.contrast, &quot;ratio&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+        }
+        m.limitations(&quot;ghost&quot;, r.limitations)
+        return m
+    }
+}
+</code></pre>
+<hr/>
+<h2>56. <code>engines/ElaEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.CoverageRecord
+import com.example.armyalfa.photodna.contracts.EngineDescriptor
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.Values.cat
+import com.example.armyalfa.photodna.contracts.Values.coverage
+import com.example.armyalfa.photodna.contracts.Values.num
+import com.example.armyalfa.photodna.dsp.BlockDct
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+/**
+ * JPEG-only Error Level Analysis lens.
+ *
+ * This engine intentionally does not return an edit verdict. It produces a
+ * native-sized residual map and descriptive statistics at a selected
+ * IJG-equivalent quality. High natural edges and saturated detail also produce
+ * large residuals, so all outputs are labelled DIRECTLY_CALCULATED and
+ * VISUALIZATION_ONLY.
+ */
+class ElaEngine : ForensicEngine {
+
+    data class Result(
+        val supported: Boolean,
+        val quality: Int,
+        val width: Int,
+        val height: Int,
+        val residual: FloatArray,
+        val mean: Double,
+        val standardDeviation: Double,
+        val maximum: Double,
+        val p95: Double,
+        val hotspotFraction: Double,
+        val coverage: CoverageRecord,
+        val limitation: String
+    )
+
+    override val descriptor = EngineDescriptor(
+        &quot;compression.ela.v1&quot;,
+        &quot;JPEG Error Level Analysis lens&quot;,
+        &quot;1.0.0&quot;
+    )
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        if (!input.codec.isJpeg) {
+            return linkedMapOf(
+                &quot;ela.verdict&quot; to ForensicValue.Categorical(&quot;UNSUPPORTED&quot;, EvidenceLabel.UNSUPPORTED),
+                &quot;ela.limitation.0&quot; to ForensicValue.Text(
+                    &quot;ELA is JPEG-only and is not executed on ${input.codec}.&quot;,
+                    EvidenceLabel.UNSUPPORTED
+                )
+            )
+        }
+        val quality = input.estimatedJpegQuality?.coerceIn(50, 96) ?: 85
+        val r = analyzePlane(input.nativeLuma, input.registry, quality)
+        val m = LinkedHashMap&lt;String, ForensicValue&gt;()
+        m.cat(&quot;ela.verdict&quot;, &quot;VISUALIZATION_ONLY&quot;, EvidenceLabel.INSUFFICIENT_EVIDENCE)
+        m.num(&quot;ela.meanDifference&quot;, r.mean, &quot;luma-level&quot;)
+        m.num(&quot;ela.stdDifference&quot;, r.standardDeviation, &quot;luma-level&quot;)
+        m.num(&quot;ela.maxDifference&quot;, r.maximum, &quot;luma-level&quot;)
+        m.num(&quot;ela.p95Difference&quot;, r.p95, &quot;luma-level&quot;)
+        m.num(&quot;ela.hotspotFraction&quot;, r.hotspotFraction, &quot;fraction&quot;)
+        m.coverage(&quot;ela&quot;, r.coverage)
+        m[&quot;ela.limitation.0&quot;] = ForensicValue.Text(
+            r.limitation,
+            EvidenceLabel.INSUFFICIENT_EVIDENCE
+        )
+        return m
+    }
+
+    fun analyzePlane(
+        plane: FloatPlane,
+        registry: PixelBufferRegistry,
+        quality: Int
+    ): Result {
+        registry.requireNative(plane, descriptor.engineId)
+        val w = plane.width - plane.width % 8
+        val h = plane.height - plane.height % 8
+        require(w &gt;= 8 &amp;&amp; h &gt;= 8) { &quot;ELA needs at least one complete 8x8 block&quot; }
+        val rec = BlockDct.requantizeLuma(
+            plane,
+            0,
+            0,
+            w,
+            h,
+            BlockDct.scaleTable(BlockDct.LUMA_Q50, quality)
+        )
+        val residual = FloatArray(plane.width * plane.height)
+        val values = DoubleArray(w * h)
+        var sum = 0.0
+        var sum2 = 0.0
+        var max = 0.0
+        var n = 0
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val d = abs(plane[x, y] - rec[y * w + x]).toDouble()
+                residual[y * plane.width + x] = d.toFloat()
+                values[n++] = d
+                sum += d
+                sum2 += d * d
+                max = maxOf(max, d)
+            }
+        }
+        values.sort()
+        val mean = sum / n
+        val variance = (sum2 / n - mean * mean).coerceAtLeast(0.0)
+        val p95 = values[((n - 1) * 0.95).toInt()]
+        val threshold = maxOf(p95, mean + 2.5 * sqrt(variance))
+        var hotspots = 0
+        for (i in 0 until n) if (values[i] &gt;= threshold) hotspots++
+        return Result(
+            true,
+            quality,
+            plane.width,
+            plane.height,
+            residual,
+            mean,
+            sqrt(variance),
+            max,
+            p95,
+            hotspots.toDouble() / n,
+            CoverageRecord.of(plane.width.toLong() * plane.height, n.toLong()),
+            &quot;ELA is a recompression-residual visualization. Its hotspot fraction is not an edit &quot; +
+                &quot;probability; natural edges, text, clipping, sharpening and mixed image detail can be bright.&quot;
+        )
+    }
+}
+</code></pre>
+<hr/>
+<h2>57. <code>engines/CfaParityEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.EngineDescriptor
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.Values.cat
+import com.example.armyalfa.photodna.contracts.Values.num
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+/**
+ * Decoded-RGB CFA parity screening.
+ *
+ * This does not recover an original Bayer mosaic. It measures whether one 2x2
+ * parity has consistently smaller green interpolation residuals, as may remain
+ * after demosaicing. Resizing, HDR fusion, denoising and JPEG compression often
+ * erase the pattern, so absence is always INCONCLUSIVE.
+ */
+class CfaParityEngine(private val config: Config = Config()) : ForensicEngine {
+
+    data class Config(
+        val minSamplesPerPhase: Long = 2_000,
+        val minAsymmetry: Double = 0.08,
+        val maxSevereJpegQuality: Int = 44
+    )
+
+    enum class Verdict { PARITY_PATTERN_PRESENT, INCONCLUSIVE, UNSUPPORTED }
+
+    data class Result(
+        val verdict: Verdict,
+        val phaseVariance: DoubleArray,
+        val dominantPhase: Int?,
+        val asymmetry: Double?,
+        val rhoRG: Double?,
+        val rhoRB: Double?,
+        val rhoGB: Double?,
+        val samples: Long,
+        val limitation: String
+    )
+
+    override val descriptor = EngineDescriptor(
+        &quot;sensor.cfa_parity.v1&quot;,
+        &quot;Decoded-RGB CFA parity and channel residual correlation&quot;,
+        &quot;1.0.0&quot;
+    )
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        if (input.estimatedJpegQuality != null &amp;&amp;
+            input.estimatedJpegQuality &lt;= config.maxSevereJpegQuality
+        ) {
+            return linkedMapOf(
+                &quot;cfa.verdict&quot; to ForensicValue.Categorical(&quot;INCONCLUSIVE&quot;, EvidenceLabel.INCONCLUSIVE),
+                &quot;cfa.limitation.0&quot; to ForensicValue.Text(
+                    &quot;Estimated JPEG quality ${input.estimatedJpegQuality} is too low for decoded-RGB CFA parity.&quot;,
+                    EvidenceLabel.INCONCLUSIVE
+                )
+            )
+        }
+        val r = analyzePlanes(
+            input.nativeRed,
+            input.nativeGreen,
+            input.nativeBlue,
+            input.registry
+        )
+        val m = LinkedHashMap&lt;String, ForensicValue&gt;()
+        m.cat(
+            &quot;cfa.verdict&quot;,
+            r.verdict.name,
+            if (r.verdict == Verdict.PARITY_PATTERN_PRESENT) {
+                EvidenceLabel.STATISTICALLY_INFERRED
+            } else {
+                EvidenceLabel.INCONCLUSIVE
+            }
+        )
+        r.dominantPhase?.let { m[&quot;cfa.dominantPhase&quot;] = ForensicValue.IntegerCount(it.toLong(), EvidenceLabel.STATISTICALLY_INFERRED) }
+        r.asymmetry?.let { m.num(&quot;cfa.asymmetry&quot;, it, &quot;ratio&quot;, EvidenceLabel.STATISTICALLY_INFERRED) }
+        r.phaseVariance.forEachIndexed { i, v -&gt;
+            if (v.isFinite()) m.num(&quot;cfa.phaseVariance.$i&quot;, v, &quot;squared-level&quot;)
+        }
+        r.rhoRG?.let { m.num(&quot;cfa.rhoRG&quot;, it, &quot;correlation&quot;, EvidenceLabel.STATISTICALLY_INFERRED) }
+        r.rhoRB?.let { m.num(&quot;cfa.rhoRB&quot;, it, &quot;correlation&quot;, EvidenceLabel.STATISTICALLY_INFERRED) }
+        r.rhoGB?.let { m.num(&quot;cfa.rhoGB&quot;, it, &quot;correlation&quot;, EvidenceLabel.STATISTICALLY_INFERRED) }
+        m[&quot;cfa.limitation.0&quot;] = ForensicValue.Text(r.limitation, EvidenceLabel.INCONCLUSIVE)
+        return m
+    }
+
+    fun analyzePlanes(
+        r: FloatPlane,
+        g: FloatPlane,
+        b: FloatPlane,
+        registry: PixelBufferRegistry
+    ): Result {
+        registry.requireNative(g, descriptor.engineId)
+        require(r.width == g.width &amp;&amp; b.width == g.width &amp;&amp; r.height == g.height &amp;&amp; b.height == g.height)
+
+        val sums = DoubleArray(4)
+        val sums2 = DoubleArray(4)
+        val counts = LongArray(4)
+        val lr = ArrayList&lt;Double&gt;()
+        val lg = ArrayList&lt;Double&gt;()
+        val lb = ArrayList&lt;Double&gt;()
+
+        for (y in 2 until g.height - 2) {
+            for (x in 2 until g.width - 2) {
+                val gv = g[x, y].toDouble()
+                if (gv &lt;= 5.0 || gv &gt;= 250.0) continue
+                val prediction = 0.25 * (
+                    g[x - 1, y] + g[x + 1, y] +
+                        g[x, y - 1] + g[x, y + 1]
+                    )
+                val e = gv - prediction
+                val phase = ((y and 1) shl 1) or (x and 1)
+                sums[phase] += e
+                sums2[phase] += e * e
+                counts[phase]++
+
+                if ((x and 3) == 0 &amp;&amp; (y and 3) == 0) {
+                    lr += lap(r, x, y)
+                    lg += lap(g, x, y)
+                    lb += lap(b, x, y)
+                }
+            }
+        }
+
+        val variances = DoubleArray(4) { i -&gt;
+            if (counts[i] &lt; 2L) Double.NaN
+            else (sums2[i] / counts[i] - (sums[i] / counts[i]) * (sums[i] / counts[i])).coerceAtLeast(0.0)
+        }
+        val valid = variances.indices.filter { variances[it].isFinite() }
+        if (valid.size &lt; 4 || counts.minOrNull()!! &lt; config.minSamplesPerPhase) {
+            return Result(
+                Verdict.INCONCLUSIVE,
+                variances,
+                null,
+                null,
+                correlation(lr, lg),
+                correlation(lr, lb),
+                correlation(lg, lb),
+                counts.sum(),
+                &quot;Decoded RGB contains too few unclipped samples to estimate a stable 2x2 parity.&quot;
+            )
+        }
+
+        val dominant = valid.minByOrNull { variances[it] }!!
+        val sorted = variances.sorted()
+        val asymmetry = if (sorted.last() &gt; 1e-12) {
+            (sorted.last() - sorted.first()) / sorted.last()
+        } else 0.0
+        val verdict = if (asymmetry &gt;= config.minAsymmetry) {
+            Verdict.PARITY_PATTERN_PRESENT
+        } else {
+            Verdict.INCONCLUSIVE
+        }
+        return Result(
+            verdict,
+            variances,
+            dominant,
+            asymmetry,
+            correlation(lr, lg),
+            correlation(lr, lb),
+            correlation(lg, lb),
+            counts.sum(),
+            &quot;A parity pattern in decoded RGB is consistent with demosaicing but does not prove raw Bayer &quot; +
+                &quot;capture. Resizing, computational photography and ISP processing can create or erase it.&quot;
+        )
+    }
+
+    private fun lap(p: FloatPlane, x: Int, y: Int): Double =
+        p[x, y] - 0.25 * (
+            p[x - 1, y] + p[x + 1, y] +
+                p[x, y - 1] + p[x, y + 1]
+            )
+
+    private fun correlation(a: List&lt;Double&gt;, b: List&lt;Double&gt;): Double? {
+        if (a.size != b.size || a.size &lt; 8) return null
+        val ma = a.average()
+        val mb = b.average()
+        var sxy = 0.0
+        var sx = 0.0
+        var sy = 0.0
+        for (i in a.indices) {
+            val x = a[i] - ma
+            val y = b[i] - mb
+            sxy += x * y
+            sx += x * x
+            sy += y * y
+        }
+        val d = sqrt(sx * sy)
+        return if (d &lt;= 1e-18) null else (sxy / d).coerceIn(-1.0, 1.0)
+    }
+}
+</code></pre>
+<hr/>
+<h2>58. <code>engines/SpectralSignalEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.EngineDescriptor
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.Values.cat
+import com.example.armyalfa.photodna.contracts.Values.count
+import com.example.armyalfa.photodna.contracts.Values.num
+import com.example.armyalfa.photodna.dsp.FastFourierTransform
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.PlaneFactory
+import com.example.armyalfa.photodna.dsp.RobustStatistics
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.sqrt
+
+/**
+ * Model-free spectral residual descriptors. These are synthetic-image screening
+ * indicators only. Zero periodic peaks never means &quot;not AI-generated&quot;, and a
+ * positive peak can come from screens, halftones, fabric or JPEG blocks.
+ */
+class SpectralSignalEngine : ForensicEngine {
+
+    override val descriptor = EngineDescriptor(
+        &quot;signal.spectral.v1&quot;,
+        &quot;Spectral residual screening&quot;,
+        &quot;1.0.0&quot;
+    )
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        val p = input.nativeLuma
+        input.registry.requireNative(p, descriptor.engineId)
+        val residual = PlaneFactory.laplacianResidual(p)
+
+        val row = averageRows(residual, p.width, p.height)
+        val col = averageColumns(residual, p.width, p.height)
+        val rowSpectrum = spectrum(row)
+        val colSpectrum = spectrum(col)
+        val rowPeaks = peakCount(rowSpectrum, p.width)
+        val colPeaks = peakCount(colSpectrum, p.height)
+        val kurtosis = kurtosis(residual)
+        val flatness = spectralFlatness(rowSpectrum + colSpectrum)
+
+        val m = LinkedHashMap&lt;String, ForensicValue&gt;()
+        m.cat(&quot;spectral.verdict&quot;, &quot;SCREENING_ONLY&quot;, EvidenceLabel.INSUFFICIENT_EVIDENCE)
+        m.count(&quot;spectral.periodicSpikeCount&quot;, (rowPeaks.first + colPeaks.first).toLong())
+        m.num(&quot;spectral.maximumPeakSnr&quot;, maxOf(rowPeaks.second, colPeaks.second), &quot;power-ratio&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+        m.num(&quot;spectral.residualKurtosis&quot;, kurtosis, &quot;excess&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+        m.num(&quot;spectral.flatness&quot;, flatness, &quot;ratio&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+        m[&quot;spectral.limitation.0&quot;] = ForensicValue.Text(
+            &quot;Spectral peaks and residual kurtosis are not generator attribution. Periodic natural texture, &quot; +
+                &quot;display capture, halftoning and codec transforms produce the same observables.&quot;,
+            EvidenceLabel.INSUFFICIENT_EVIDENCE
+        )
+        return m
+    }
+
+    private fun averageRows(data: FloatArray, w: Int, h: Int): DoubleArray {
+        val out = DoubleArray(w)
+        for (y in 0 until h) for (x in 0 until w) out[x] += data[y * w + x]
+        for (x in out.indices) out[x] /= h
+        return out
+    }
+
+    private fun averageColumns(data: FloatArray, w: Int, h: Int): DoubleArray {
+        val out = DoubleArray(h)
+        for (y in 0 until h) for (x in 0 until w) out[y] += data[y * w + x]
+        for (y in out.indices) out[y] /= w
+        return out
+    }
+
+    private fun spectrum(signal: DoubleArray): DoubleArray {
+        val n = FastFourierTransform.nextPowerOfTwo(signal.size)
+        val window = FastFourierTransform.hannWindow(signal.size)
+        val padded = DoubleArray(n)
+        val mean = signal.average()
+        for (i in signal.indices) padded[i] = (signal[i] - mean) * window[i]
+        return FastFourierTransform.magnitudeSpectrum(padded)
+    }
+
+    private fun peakCount(mag: DoubleArray, sourceLength: Int): Pair&lt;Int, Double&gt; {
+        if (mag.size &lt; 8) return 0 to 0.0
+        val power = DoubleArray(mag.size) { mag[it] * mag[it] }
+        val med = RobustStatistics.median(power.copyOfRange(2, power.size)) ?: return 0 to 0.0
+        val floor = med.coerceAtLeast(1e-18)
+        var count = 0
+        var maxSnr = 0.0
+        for (i in 2 until power.size - 1) {
+            val frequency = i.toDouble() / ((power.size - 1) * 2)
+            val jpegHarmonic = (1..4).any { abs(frequency - it / 8.0) &lt; 1.5 / sourceLength }
+            if (jpegHarmonic) continue
+            val snr = power[i] / floor
+            if (power[i] &gt; power[i - 1] &amp;&amp; power[i] &gt;= power[i + 1] &amp;&amp; snr &gt;= 16.0) {
+                count++
+                maxSnr = maxOf(maxSnr, snr)
+            }
+        }
+        return count to maxSnr
+    }
+
+    private fun kurtosis(v: FloatArray): Double {
+        if (v.isEmpty()) return 0.0
+        var mean = 0.0
+        for (x in v) mean += x
+        mean /= v.size
+        var m2 = 0.0
+        var m4 = 0.0
+        for (x in v) {
+            val d = x - mean
+            val d2 = d * d
+            m2 += d2
+            m4 += d2 * d2
+        }
+        m2 /= v.size
+        m4 /= v.size
+        return if (m2 &lt;= 1e-18) 0.0 else m4 / (m2 * m2) - 3.0
+    }
+
+    private fun spectralFlatness(mag: DoubleArray): Double {
+        if (mag.size &lt;= 2) return 0.0
+        var logSum = 0.0
+        var linearSum = 0.0
+        var n = 0
+        for (i in 2 until mag.size) {
+            val p = (mag[i] * mag[i]).coerceAtLeast(1e-18)
+            logSum += ln(p)
+            linearSum += p
+            n++
+        }
+        return if (n == 0 || linearSum &lt;= 0.0) 0.0 else {
+            (exp(logSum / n) / (linearSum / n)).coerceIn(0.0, 1.0)
+        }
+    }
+
+    private operator fun DoubleArray.plus(other: DoubleArray): DoubleArray {
+        val out = DoubleArray(size + other.size)
+        System.arraycopy(this, 0, out, 0, size)
+        System.arraycopy(other, 0, out, size, other.size)
+        return out
+    }
+}
+</code></pre>
+<hr/>
+<h2>59. <code>engines/PerceptualHashEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.EngineDescriptor
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.dsp.BlockDct
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.RobustStatistics
+
+/** Deterministic aHash, dHash and pHash identity fingerprints. Not authenticity evidence. */
+class PerceptualHashEngine : ForensicEngine {
+
+    override val descriptor = EngineDescriptor(
+        &quot;identity.perceptual_hash.v1&quot;,
+        &quot;Perceptual image fingerprints&quot;,
+        &quot;1.0.0&quot;
+    )
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        input.registry.requireNative(input.nativeLuma, descriptor.engineId)
+        val a = averageHash(input.nativeLuma)
+        val d = differenceHash(input.nativeLuma)
+        val p = perceptualHash(input.nativeLuma)
+        return linkedMapOf(
+            &quot;hash.aHashHex&quot; to ForensicValue.Text(a, EvidenceLabel.DIRECTLY_CALCULATED),
+            &quot;hash.dHashHex&quot; to ForensicValue.Text(d, EvidenceLabel.DIRECTLY_CALCULATED),
+            &quot;hash.pHashHex&quot; to ForensicValue.Text(p, EvidenceLabel.DIRECTLY_CALCULATED),
+            &quot;hash.limitation.0&quot; to ForensicValue.Text(
+                &quot;Perceptual hashes identify visually similar content; they do not determine provenance or authenticity.&quot;,
+                EvidenceLabel.INSUFFICIENT_EVIDENCE
+            )
+        )
+    }
+
+    fun averageHash(p: FloatPlane): String {
+        val s = resize(p, 8, 8)
+        val mean = s.average()
+        return bitsToHex(BooleanArray(64) { s[it] &gt;= mean })
+    }
+
+    fun differenceHash(p: FloatPlane): String {
+        val s = resize(p, 9, 8)
+        val bits = BooleanArray(64)
+        var k = 0
+        for (y in 0 until 8) for (x in 0 until 8) {
+            bits[k++] = s[y * 9 + x] &gt; s[y * 9 + x + 1]
+        }
+        return bitsToHex(bits)
+    }
+
+    fun perceptualHash(p: FloatPlane): String {
+        val small = resize(p, 32, 32)
+        val coeff = BlockDct.dctNxN(small, 32)
+        val low = DoubleArray(64)
+        var k = 0
+        for (y in 0 until 8) for (x in 0 until 8) low[k++] = coeff[y * 32 + x]
+        val med = RobustStatistics.median(low.copyOfRange(1, 64)) ?: 0.0
+        val bits = BooleanArray(64) { i -&gt; if (i == 0) false else low[i] &gt;= med }
+        return bitsToHex(bits)
+    }
+
+    private fun resize(p: FloatPlane, ow: Int, oh: Int): DoubleArray {
+        val out = DoubleArray(ow * oh)
+        for (y in 0 until oh) {
+            val sy = (y + 0.5) * p.height / oh - 0.5
+            val y0 = sy.toInt().coerceIn(0, p.height - 1)
+            val y1 = (y0 + 1).coerceAtMost(p.height - 1)
+            val fy = (sy - y0).coerceIn(0.0, 1.0)
+            for (x in 0 until ow) {
+                val sx = (x + 0.5) * p.width / ow - 0.5
+                val x0 = sx.toInt().coerceIn(0, p.width - 1)
+                val x1 = (x0 + 1).coerceAtMost(p.width - 1)
+                val fx = (sx - x0).coerceIn(0.0, 1.0)
+                val top = p[x0, y0] + (p[x1, y0] - p[x0, y0]) * fx
+                val bot = p[x0, y1] + (p[x1, y1] - p[x0, y1]) * fx
+                out[y * ow + x] = top + (bot - top) * fy
+            }
+        }
+        return out
+    }
+
+    private fun bitsToHex(bits: BooleanArray): String {
+        require(bits.size % 4 == 0)
+        val chars = CharArray(bits.size / 4)
+        val hex = &quot;0123456789abcdef&quot;
+        for (i in chars.indices) {
+            var v = 0
+            for (b in 0..3) v = (v shl 1) or if (bits[i * 4 + b]) 1 else 0
+            chars[i] = hex[v]
+        }
+        return String(chars)
+    }
+}
+</code></pre>
+<hr/>
+<h2>60. <code>engines/SteganographyEngine.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.engines
+
+import com.example.armyalfa.photodna.contracts.EngineDescriptor
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicEngine
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.Values.cat
+import com.example.armyalfa.photodna.contracts.Values.num
+import kotlin.math.abs
+import kotlin.math.ln
+
+/**
+ * Conservative decoded-sample LSB screening.
+ *
+ * It reports entropy, pair-of-values imbalance and adjacent-bit correlation.
+ * It does not claim a payload, because compression, dithering, denoising and
+ * synthetic rendering can produce the same distributions.
+ */
+class SteganographyEngine : ForensicEngine {
+
+    override val descriptor = EngineDescriptor(
+        &quot;signal.steg_screen.v1&quot;,
+        &quot;Decoded-sample LSB screening&quot;,
+        &quot;1.0.0&quot;
+    )
+
+    override fun analyze(input: ForensicImageInput): Map&lt;String, ForensicValue&gt; {
+        input.registry.requireNative(input.nativeLuma, descriptor.engineId)
+        val values = input.nativeLuma.data
+        var zeros = 0L
+        var ones = 0L
+        var transitions = 0L
+        var pairs = 0L
+        val hist = LongArray(256)
+        var previous = -1
+        for (v in values) {
+            val q = v.toInt().coerceIn(0, 255)
+            hist[q]++
+            val bit = q and 1
+            if (bit == 0) zeros++ else ones++
+            if (previous &gt;= 0) {
+                if (bit != previous) transitions++
+                pairs++
+            }
+            previous = bit
+        }
+        val total = zeros + ones
+        val p0 = if (total == 0L) 0.0 else zeros.toDouble() / total
+        val p1 = 1.0 - p0
+        val entropy = entropy2(p0, p1)
+        var imbalance = 0.0
+        var mass = 0L
+        for (k in 0 until 256 step 2) {
+            imbalance += abs(hist[k] - hist[k + 1]).toDouble()
+            mass += hist[k] + hist[k + 1]
+        }
+        val pov = if (mass == 0L) 0.0 else imbalance / mass
+        val transitionRate = if (pairs == 0L) 0.0 else transitions.toDouble() / pairs
+        val status = if (entropy &gt; 0.995 &amp;&amp; pov &lt; 0.01 &amp;&amp; abs(transitionRate - 0.5) &lt; 0.01) {
+            &quot;LSB_RANDOMNESS_ELEVATED&quot;
+        } else {
+            &quot;NO_STANDALONE_INDICATOR&quot;
+        }
+
+        val m = LinkedHashMap&lt;String, ForensicValue&gt;()
+        m.cat(&quot;steg.verdict&quot;, status, EvidenceLabel.INSUFFICIENT_EVIDENCE)
+        m.num(&quot;steg.lsbEntropy&quot;, entropy, &quot;bits&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+        m.num(&quot;steg.pairOfValuesImbalance&quot;, pov, &quot;fraction&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+        m.num(&quot;steg.lsbTransitionRate&quot;, transitionRate, &quot;fraction&quot;, EvidenceLabel.STATISTICALLY_INFERRED)
+        m[&quot;steg.limitation.0&quot;] = ForensicValue.Text(
+            &quot;High LSB entropy is not proof of steganography. JPEG decoding, sensor noise, dithering, &quot; +
+                &quot;rendering and colour conversion can randomise decoded least-significant bits.&quot;,
+            EvidenceLabel.INSUFFICIENT_EVIDENCE
+        )
+        return m
+    }
+
+    private fun entropy2(a: Double, b: Double): Double {
+        fun term(p: Double): Double = if (p &lt;= 0.0) 0.0 else -p * ln(p) / ln(2.0)
+        return term(a) + term(b)
+    }
+}
+</code></pre>
+<hr/>
+<h2>61. <code>fusion/SplicingLocalizationFusion.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.fusion
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import kotlin.math.ceil
+import kotlin.math.floor
+
+/**
+ * Region-level fusion of noise, grid-phase, ghost and resampling maps.
+ *
+ * A region becomes SUPPORTED only when at least two independent cue families
+ * overlap the same analysis cell. A single cue remains INCONCLUSIVE and is
+ * retained for visual inspection.
+ */
+object SplicingLocalizationFusion {
+
+    data class Config(
+        val gridColumns: Int = 16,
+        val gridRows: Int = 16,
+        val minimumFamilies: Int = 2,
+        val minimumConnectedCells: Int = 2
+    )
+
+    data class Region(
+        val id: Int,
+        val xNorm: Double,
+        val yNorm: Double,
+        val widthNorm: Double,
+        val heightNorm: Double,
+        val cellCount: Int,
+        val cueFamilies: Set&lt;String&gt;,
+        val score: Double,
+        val label: EvidenceLabel
+    )
+
+    data class Result(
+        val regions: List&lt;Region&gt;,
+        val supportedRegionCount: Int,
+        val inconclusiveRegionCount: Int
+    )
+
+    fun fuse(
+        values: Map&lt;String, ForensicValue&gt;,
+        config: Config = Config()
+    ): Result {
+        require(config.gridColumns &gt; 0 &amp;&amp; config.gridRows &gt; 0)
+        val cells = Array(config.gridColumns * config.gridRows) { linkedSetOf&lt;String&gt;() }
+
+        ingestTileFamily(values, &quot;noise&quot;, &quot;NOISE&quot;, cells, config)
+        ingestTileFamily(values, &quot;grid&quot;, &quot;GRID_PHASE&quot;, cells, config)
+        ingestTileFamily(values, &quot;ghost&quot;, &quot;JPEG_GHOST&quot;, cells, config)
+        ingestTileFamily(values, &quot;resampling&quot;, &quot;RESAMPLING&quot;, cells, config)
+        ingestCmfd(values, cells, config)
+
+        val active = BooleanArray(cells.size) { cells[it].isNotEmpty() }
+        val seen = BooleanArray(cells.size)
+        val queue = IntArray(cells.size)
+        val regions = ArrayList&lt;Region&gt;()
+        var nextId = 0
+
+        for (start in cells.indices) {
+            if (!active[start] || seen[start]) continue
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            seen[start] = true
+            val members = ArrayList&lt;Int&gt;()
+            val families = linkedSetOf&lt;String&gt;()
+            while (head &lt; tail) {
+                val i = queue[head++]
+                members += i
+                families += cells[i]
+                val x = i % config.gridColumns
+                val y = i / config.gridColumns
+                val neighbours = intArrayOf(
+                    if (x &gt; 0) i - 1 else -1,
+                    if (x + 1 &lt; config.gridColumns) i + 1 else -1,
+                    if (y &gt; 0) i - config.gridColumns else -1,
+                    if (y + 1 &lt; config.gridRows) i + config.gridColumns else -1
+                )
+                for (n in neighbours) {
+                    if (n &gt;= 0 &amp;&amp; active[n] &amp;&amp; !seen[n]) {
+                        seen[n] = true
+                        queue[tail++] = n
+                    }
+                }
+            }
+
+            val minX = members.minOf { it % config.gridColumns }
+            val maxX = members.maxOf { it % config.gridColumns }
+            val minY = members.minOf { it / config.gridColumns }
+            val maxY = members.maxOf { it / config.gridColumns }
+            val supported = families.size &gt;= config.minimumFamilies &amp;&amp;
+                members.size &gt;= config.minimumConnectedCells
+            regions += Region(
+                id = nextId++,
+                xNorm = minX.toDouble() / config.gridColumns,
+                yNorm = minY.toDouble() / config.gridRows,
+                widthNorm = (maxX - minX + 1).toDouble() / config.gridColumns,
+                heightNorm = (maxY - minY + 1).toDouble() / config.gridRows,
+                cellCount = members.size,
+                cueFamilies = families,
+                score = (families.size / 5.0 + members.size / cells.size.toDouble()).coerceIn(0.0, 1.0),
+                label = if (supported) EvidenceLabel.SUPPORTED else EvidenceLabel.INCONCLUSIVE
+            )
+        }
+
+        return Result(
+            regions.sortedWith(
+                compareByDescending&lt;Region&gt; { it.label == EvidenceLabel.SUPPORTED }
+                    .thenByDescending { it.score }
+            ),
+            regions.count { it.label == EvidenceLabel.SUPPORTED },
+            regions.count { it.label == EvidenceLabel.INCONCLUSIVE }
+        )
+    }
+
+    fun appendValues(
+        target: MutableMap&lt;String, ForensicValue&gt;,
+        result: Result
+    ) {
+        target[&quot;splice.regionCount&quot;] = ForensicValue.IntegerCount(
+            result.regions.size.toLong(),
+            EvidenceLabel.DIRECTLY_CALCULATED
+        )
+        target[&quot;splice.supportedRegionCount&quot;] = ForensicValue.IntegerCount(
+            result.supportedRegionCount.toLong(),
+            if (result.supportedRegionCount &gt; 0) EvidenceLabel.SUPPORTED else EvidenceLabel.INCONCLUSIVE
+        )
+        result.regions.forEach { r -&gt;
+            val p = &quot;splice.region.${r.id}&quot;
+            target[&quot;$p.xNorm&quot;] = ForensicValue.Numeric(r.xNorm, &quot;fraction&quot;, r.label)
+            target[&quot;$p.yNorm&quot;] = ForensicValue.Numeric(r.yNorm, &quot;fraction&quot;, r.label)
+            target[&quot;$p.widthNorm&quot;] = ForensicValue.Numeric(r.widthNorm, &quot;fraction&quot;, r.label)
+            target[&quot;$p.heightNorm&quot;] = ForensicValue.Numeric(r.heightNorm, &quot;fraction&quot;, r.label)
+            target[&quot;$p.cellCount&quot;] = ForensicValue.IntegerCount(r.cellCount.toLong(), r.label)
+            target[&quot;$p.cueFamilies&quot;] = ForensicValue.Text(r.cueFamilies.sorted().joinToString(&quot;,&quot;), r.label)
+            target[&quot;$p.score&quot;] = ForensicValue.Numeric(r.score, &quot;bounded-support&quot;, r.label)
+        }
+    }
+
+    private fun ingestTileFamily(
+        values: Map&lt;String, ForensicValue&gt;,
+        prefix: String,
+        family: String,
+        cells: Array&lt;LinkedHashSet&lt;String&gt;&gt;,
+        config: Config
+    ) {
+        val xKeys = values.keys.filter { it.startsWith(&quot;$prefix.tile.&quot;) &amp;&amp; it.endsWith(&quot;.x&quot;) }
+        for (xKey in xKeys) {
+            val base = xKey.removeSuffix(&quot;.x&quot;)
+            val x = number(values[xKey])?.toInt() ?: continue
+            val y = number(values[&quot;$base.y&quot;])?.toInt() ?: continue
+            val cols = inferTileExtent(values, prefix, &quot;x&quot;).coerceAtLeast(1)
+            val rows = inferTileExtent(values, prefix, &quot;y&quot;).coerceAtLeast(1)
+            val gx = floor((x + 0.5) / cols * config.gridColumns).toInt()
+                .coerceIn(0, config.gridColumns - 1)
+            val gy = floor((y + 0.5) / rows * config.gridRows).toInt()
+                .coerceIn(0, config.gridRows - 1)
+            cells[gy * config.gridColumns + gx] += family
+        }
+    }
+
+    private fun ingestCmfd(
+        values: Map&lt;String, ForensicValue&gt;,
+        cells: Array&lt;LinkedHashSet&lt;String&gt;&gt;,
+        config: Config
+    ) {
+        var i = 0
+        while (true) {
+            val source = text(values[&quot;cmfd.model.$i.sourceRect&quot;]) ?: break
+            val destination = text(values[&quot;cmfd.model.$i.destRect&quot;]) ?: break
+            markRectCsv(source, &quot;COPY_MOVE&quot;, cells, config)
+            markRectCsv(destination, &quot;COPY_MOVE&quot;, cells, config)
+            i++
+        }
+    }
+
+    private fun markRectCsv(
+        csv: String,
+        family: String,
+        cells: Array&lt;LinkedHashSet&lt;String&gt;&gt;,
+        config: Config
+    ) {
+        val p = csv.split(&#x27;,&#x27;)
+        if (p.size != 4) return
+        val x = p[0].toDoubleOrNull() ?: return
+        val y = p[1].toDoubleOrNull() ?: return
+        val w = p[2].toDoubleOrNull() ?: return
+        val h = p[3].toDoubleOrNull() ?: return
+
+        /*
+         * CMFD rectangles may already be normalised. Values greater than one
+         * cannot be normalised without native dimensions, so those are ignored
+         * here; the UI still renders them from the engine&#x27;s native coordinates.
+         */
+        if (x !in 0.0..1.0 || y !in 0.0..1.0 || w !in 0.0..1.0 || h !in 0.0..1.0) return
+        val x0 = floor(x * config.gridColumns).toInt().coerceIn(0, config.gridColumns - 1)
+        val y0 = floor(y * config.gridRows).toInt().coerceIn(0, config.gridRows - 1)
+        val x1 = ceil((x + w) * config.gridColumns).toInt().coerceIn(x0 + 1, config.gridColumns)
+        val y1 = ceil((y + h) * config.gridRows).toInt().coerceIn(y0 + 1, config.gridRows)
+        for (gy in y0 until y1) for (gx in x0 until x1) {
+            cells[gy * config.gridColumns + gx] += family
+        }
+    }
+
+    private fun inferTileExtent(
+        values: Map&lt;String, ForensicValue&gt;,
+        prefix: String,
+        suffix: String
+    ): Int {
+        var max = -1
+        for ((key, value) in values) {
+            if (key.startsWith(&quot;$prefix.tile.&quot;) &amp;&amp; key.endsWith(&quot;.$suffix&quot;)) {
+                max = maxOf(max, number(value)?.toInt() ?: -1)
+            }
+        }
+        return max + 1
+    }
+
+    private fun number(v: ForensicValue?): Double? = when (v) {
+        is ForensicValue.Numeric -&gt; v.value
+        is ForensicValue.IntegerCount -&gt; v.value.toDouble()
+        else -&gt; null
+    }
+
+    private fun text(v: ForensicValue?): String? = when (v) {
+        is ForensicValue.Text -&gt; v.value
+        is ForensicValue.Categorical -&gt; v.value
+        else -&gt; null
+    }
+}
+</code></pre>
+<hr/>
+<h2>62. <code>fusion/FusionGate.kt</code> (replacement v2)</h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.fusion
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.LimitationNote
+
+/**
+ * Fail-closed case fusion. Metadata, ELA, steganography and generic spectral
+ * descriptors are contextual only. They never supply a positive authenticity
+ * or manipulation family.
+ */
+class FusionGate(private val config: Config = Config()) {
+
+    data class Config(
+        val minCoverageFraction: Double = 0.50,
+        val minPositiveFamilies: Int = 2,
+        val minNativePixels: Long = 256L * 256L
+    )
+
+    enum class CaseVerdict {
+        MANIPULATION_SUPPORTED,
+        NO_MANIPULATION_DETECTED,
+        INSUFFICIENT_EVIDENCE
+    }
+
+    enum class CueFamily {
+        NOISE,
+        RESAMPLING,
+        COPY_MOVE,
+        GRID_PHASE,
+        JPEG_GHOST,
+        BITSTREAM,
+        OPTICS,
+        CFA,
+        PRNU,
+        REGION_FUSION,
+        METADATA,
+        ELA,
+        SPECTRAL,
+        STEGANOGRAPHY
+    }
+
+    enum class CueState { POSITIVE, NEGATIVE, INCONCLUSIVE, UNSUPPORTED, ABSENT }
+
+    data class Cue(
+        val family: CueFamily,
+        val sourceKey: String,
+        val state: CueState,
+        val label: EvidenceLabel,
+        val detail: String,
+        val pixelVerified: Boolean = false,
+        val deciding: Boolean = true
+    )
+
+    data class Decision(
+        val verdict: CaseVerdict,
+        val cues: List&lt;Cue&gt;,
+        val positiveFamilies: Set&lt;CueFamily&gt;,
+        val negativeFamilies: Set&lt;CueFamily&gt;,
+        val inconclusiveFamilies: Set&lt;CueFamily&gt;,
+        val qualityGatePassed: Boolean,
+        val reasoning: List&lt;String&gt;,
+        val limitations: List&lt;LimitationNote&gt;
+    )
+
+    fun decide(
+        values: Map&lt;String, ForensicValue&gt;,
+        nativeWidth: Int,
+        nativeHeight: Int
+    ): Decision {
+        val cues = listOf(
+            cue(
+                values,
+                CueFamily.NOISE,
+                &quot;noise.verdict&quot;,
+                setOf(&quot;LOCAL_NOISE_INCONSISTENCY&quot;),
+                setOf(&quot;CONSISTENT_SINGLE_CAPTURE&quot;)
+            ),
+            cue(
+                values,
+                CueFamily.RESAMPLING,
+                &quot;resampling.verdict&quot;,
+                setOf(&quot;RESAMPLING_DETECTED&quot;),
+                setOf(&quot;NO_RESAMPLING_EVIDENCE&quot;)
+            ),
+            copyMoveCue(values),
+            cue(
+                values,
+                CueFamily.GRID_PHASE,
+                &quot;grid.verdict&quot;,
+                setOf(&quot;LOCAL_PHASE_MISMATCH&quot;),
+                setOf(&quot;SINGLE_GRID_PHASE&quot;)
+            ),
+            cue(
+                values,
+                CueFamily.JPEG_GHOST,
+                &quot;ghost.verdict&quot;,
+                setOf(&quot;LOCAL_GHOST_MISMATCH&quot;),
+                setOf(&quot;CONSISTENT_COMPRESSION&quot;)
+            ),
+            cue(
+                values,
+                CueFamily.BITSTREAM,
+                &quot;bitstream.doubleCompression&quot;,
+                setOf(&quot;DETECTED&quot;),
+                setOf(&quot;NOT_DETECTED&quot;)
+            ),
+            opticsCue(values),
+            cfaCue(values),
+            prnuCue(values),
+            regionCue(values),
+            contextCue(values, CueFamily.METADATA, &quot;metadata.softwareTag&quot;),
+            contextCue(values, CueFamily.ELA, &quot;ela.verdict&quot;),
+            contextCue(values, CueFamily.SPECTRAL, &quot;spectral.verdict&quot;),
+            contextCue(values, CueFamily.STEGANOGRAPHY, &quot;steg.verdict&quot;)
+        )
+
+        val limitations = ArrayList&lt;LimitationNote&gt;()
+        val reasoning = ArrayList&lt;String&gt;()
+        var qualityPassed = true
+        val pixels = nativeWidth.toLong() * nativeHeight.toLong()
+        if (pixels &lt; config.minNativePixels) {
+            qualityPassed = false
+            limitations += LimitationNote(
+                &quot;FUSION_IMAGE_TOO_SMALL&quot;,
+                &quot;Native raster ${nativeWidth}x$nativeHeight has $pixels pixels; &quot; +
+                    &quot;${config.minNativePixels} are required.&quot;,
+                true
+            )
+        }
+
+        val mutable = cues.toMutableList()
+        val coverageFamilies = mapOf(
+            CueFamily.NOISE to &quot;noise&quot;,
+            CueFamily.RESAMPLING to &quot;resampling&quot;,
+            CueFamily.COPY_MOVE to &quot;cmfd&quot;,
+            CueFamily.GRID_PHASE to &quot;grid&quot;,
+            CueFamily.JPEG_GHOST to &quot;ghost&quot;
+        )
+        for ((family, prefix) in coverageFamilies) {
+            val expected = long(values[&quot;$prefix.coverage.expected&quot;])
+            val evaluated = long(values[&quot;$prefix.coverage.evaluated&quot;])
+            if (expected != null &amp;&amp; evaluated != null &amp;&amp; expected &gt; 0L) {
+                val fraction = evaluated.toDouble() / expected
+                if (fraction &lt; config.minCoverageFraction) {
+                    val index = mutable.indexOfFirst { it.family == family }
+                    if (index &gt;= 0 &amp;&amp; mutable[index].state == CueState.POSITIVE) {
+                        mutable[index] = mutable[index].copy(
+                            state = CueState.INCONCLUSIVE,
+                            label = EvidenceLabel.INCONCLUSIVE,
+                            detail = mutable[index].detail +
+                                &quot;; demoted because coverage was ${&quot;%.1f&quot;.format(fraction * 100)}%&quot;
+                        )
+                    }
+                    limitations += LimitationNote(
+                        &quot;FUSION_LOW_COVERAGE_${family.name}&quot;,
+                        &quot;$family evaluated $evaluated of $expected units.&quot;,
+                        true
+                    )
+                }
+            }
+        }
+
+        val deciding = mutable.filter { it.deciding }
+        val positive = deciding.filter { it.state == CueState.POSITIVE }.map { it.family }.toSet()
+        val negative = deciding.filter { it.state == CueState.NEGATIVE }.map { it.family }.toSet()
+        val inconclusive = deciding.filter { it.state == CueState.INCONCLUSIVE }.map { it.family }.toSet()
+        val pixelVerified = deciding.any { it.state == CueState.POSITIVE &amp;&amp; it.pixelVerified }
+        val regionSupported = positive.contains(CueFamily.REGION_FUSION)
+
+        val verdict = when {
+            !qualityPassed -&gt; {
+                reasoning += &quot;Native-raster quality gate failed; verdict withheld.&quot;
+                CaseVerdict.INSUFFICIENT_EVIDENCE
+            }
+            pixelVerified -&gt; {
+                reasoning += &quot;A copy-move model passed affine verification and native-pixel NCC.&quot;
+                CaseVerdict.MANIPULATION_SUPPORTED
+            }
+            regionSupported -&gt; {
+                reasoning += &quot;At least one region contains two or more overlapping independent cue families.&quot;
+                CaseVerdict.MANIPULATION_SUPPORTED
+            }
+            positive.size &gt;= config.minPositiveFamilies -&gt; {
+                reasoning += &quot;${positive.size} independent positive families corroborate: $positive.&quot;
+                CaseVerdict.MANIPULATION_SUPPORTED
+            }
+            positive.isNotEmpty() -&gt; {
+                reasoning += &quot;Only ${positive.size} deciding family is positive; corroboration is insufficient.&quot;
+                CaseVerdict.INSUFFICIENT_EVIDENCE
+            }
+            negative.size &gt;= 3 &amp;&amp; inconclusive.size &lt;= 1 -&gt; {
+                reasoning += &quot;$negative returned no manipulation evidence; this is not proof of authenticity.&quot;
+                CaseVerdict.NO_MANIPULATION_DETECTED
+            }
+            else -&gt; {
+                reasoning += &quot;Evidence is incomplete or mutually non-decisive. Hypothesis N applies.&quot;
+                CaseVerdict.INSUFFICIENT_EVIDENCE
+            }
+        }
+
+        return Decision(
+            verdict,
+            mutable,
+            positive,
+            negative,
+            inconclusive,
+            qualityPassed,
+            reasoning,
+            limitations
+        )
+    }
+
+    private fun cue(
+        values: Map&lt;String, ForensicValue&gt;,
+        family: CueFamily,
+        key: String,
+        positiveValues: Set&lt;String&gt;,
+        negativeValues: Set&lt;String&gt;
+    ): Cue {
+        val value = text(values[key])
+            ?: return Cue(family, key, CueState.ABSENT, EvidenceLabel.INCONCLUSIVE, &quot;Engine did not return a verdict.&quot;)
+        val label = values[key]?.label ?: EvidenceLabel.INCONCLUSIVE
+        return when {
+            value in positiveValues -&gt; Cue(family, key, CueState.POSITIVE, label, value)
+            value in negativeValues -&gt; Cue(family, key, CueState.NEGATIVE, label, value)
+            value == &quot;UNSUPPORTED&quot; -&gt; Cue(family, key, CueState.UNSUPPORTED, label, value)
+            else -&gt; Cue(family, key, CueState.INCONCLUSIVE, label, value)
+        }
+    }
+
+    private fun copyMoveCue(values: Map&lt;String, ForensicValue&gt;): Cue {
+        val base = cue(
+            values,
+            CueFamily.COPY_MOVE,
+            &quot;cmfd.verdict&quot;,
+            setOf(&quot;COPY_MOVE_DETECTED&quot;),
+            setOf(&quot;NO_COPY_MOVE_EVIDENCE&quot;)
+        )
+        val ncc = number(values[&quot;cmfd.model.0.verificationNcc&quot;])
+        return base.copy(pixelVerified = base.state == CueState.POSITIVE &amp;&amp; ncc != null &amp;&amp; ncc &gt;= 0.70)
+    }
+
+    private fun opticsCue(values: Map&lt;String, ForensicValue&gt;): Cue {
+        val value = text(values[&quot;optics.consistent&quot;])
+            ?: return Cue(
+                CueFamily.OPTICS,
+                &quot;optics.consistent&quot;,
+                CueState.ABSENT,
+                EvidenceLabel.INCONCLUSIVE,
+                &quot;Engine did not run.&quot;
+            )
+        return if (value == &quot;true&quot;) {
+            Cue(
+                CueFamily.OPTICS,
+                &quot;optics.consistent&quot;,
+                CueState.NEGATIVE,
+                values[&quot;optics.consistent&quot;]!!.label,
+                &quot;Optical measurements are internally consistent.&quot;
+            )
+        } else {
+            Cue(
+                CueFamily.OPTICS,
+                &quot;optics.consistent&quot;,
+                CueState.INCONCLUSIVE,
+                EvidenceLabel.INCONCLUSIVE,
+                &quot;Optical inconsistency is non-deciding because ISP correction can create it.&quot;
+            )
+        }
+    }
+
+    private fun cfaCue(values: Map&lt;String, ForensicValue&gt;): Cue {
+        val value = text(values[&quot;cfa.verdict&quot;])
+            ?: return Cue(
+                CueFamily.CFA,
+                &quot;cfa.verdict&quot;,
+                CueState.ABSENT,
+                EvidenceLabel.INCONCLUSIVE,
+                &quot;Engine did not run.&quot;
+            )
+        return Cue(
+            CueFamily.CFA,
+            &quot;cfa.verdict&quot;,
+            CueState.INCONCLUSIVE,
+            values[&quot;cfa.verdict&quot;]!!.label,
+            value,
+            deciding = false
+        )
+    }
+
+    private fun prnuCue(values: Map&lt;String, ForensicValue&gt;): Cue {
+        val value = text(values[&quot;prnu.decision&quot;])
+            ?: return Cue(
+                CueFamily.PRNU,
+                &quot;prnu.decision&quot;,
+                CueState.ABSENT,
+                EvidenceLabel.INCONCLUSIVE,
+                &quot;No enrolled device profile was evaluated.&quot;
+            )
+        return when (value) {
+            &quot;MATCH&quot; -&gt; Cue(
+                CueFamily.PRNU,
+                &quot;prnu.decision&quot;,
+                CueState.NEGATIVE,
+                values[&quot;prnu.decision&quot;]!!.label,
+                &quot;Image residual matches an enrolled profile.&quot;
+            )
+            else -&gt; Cue(
+                CueFamily.PRNU,
+                &quot;prnu.decision&quot;,
+                CueState.INCONCLUSIVE,
+                values[&quot;prnu.decision&quot;]!!.label,
+                &quot;A PRNU non-match identifies no manipulation by itself.&quot;
+            )
+        }
+    }
+
+    private fun regionCue(values: Map&lt;String, ForensicValue&gt;): Cue {
+        val count = long(values[&quot;splice.supportedRegionCount&quot;])
+            ?: return Cue(
+                CueFamily.REGION_FUSION,
+                &quot;splice.supportedRegionCount&quot;,
+                CueState.ABSENT,
+                EvidenceLabel.INCONCLUSIVE,
+                &quot;Region fusion did not run.&quot;
+            )
+        return if (count &gt; 0L) {
+            Cue(
+                CueFamily.REGION_FUSION,
+                &quot;splice.supportedRegionCount&quot;,
+                CueState.POSITIVE,
+                EvidenceLabel.SUPPORTED,
+                &quot;$count corroborated region(s) contain at least two cue families.&quot;
+            )
+        } else {
+            Cue(
+                CueFamily.REGION_FUSION,
+                &quot;splice.supportedRegionCount&quot;,
+                CueState.INCONCLUSIVE,
+                EvidenceLabel.INCONCLUSIVE,
+                &quot;No region reached the two-family corroboration gate.&quot;
+            )
+        }
+    }
+
+    private fun contextCue(
+        values: Map&lt;String, ForensicValue&gt;,
+        family: CueFamily,
+        key: String
+    ): Cue {
+        val value = text(values[key])
+            ?: return Cue(
+                family,
+                key,
+                CueState.ABSENT,
+                EvidenceLabel.INCONCLUSIVE,
+                &quot;Not present.&quot;,
+                deciding = false
+            )
+        return Cue(
+            family,
+            key,
+            CueState.INCONCLUSIVE,
+            values[key]!!.label,
+            value,
+            deciding = false
+        )
+    }
+
+    private fun text(v: ForensicValue?): String? = when (v) {
+        is ForensicValue.Categorical -&gt; v.value
+        is ForensicValue.Text -&gt; v.value
+        is ForensicValue.Flag -&gt; v.value.toString()
+        else -&gt; null
+    }
+
+    private fun number(v: ForensicValue?): Double? = when (v) {
+        is ForensicValue.Numeric -&gt; v.value
+        is ForensicValue.IntegerCount -&gt; v.value.toDouble()
+        else -&gt; null
+    }
+
+    private fun long(v: ForensicValue?): Long? = when (v) {
+        is ForensicValue.IntegerCount -&gt; v.value
+        is ForensicValue.Numeric -&gt; v.value.toLong()
+        else -&gt; null
+    }
+}
+</code></pre>
+<hr/>
+<h2>63. <code>report/ForensicReportAssembler.kt</code> (schema 4 replacement)</h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.report
+
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import com.example.armyalfa.photodna.fusion.FusionGate
+import java.security.MessageDigest
+
+/**
+ * Stable schema-4 JSON report. Output ordering is deterministic. Non-finite
+ * numbers cannot enter ForensicValue.Numeric, so every emitted report is valid
+ * JSON without silently converting scientific failures into zero.
+ */
+object ForensicReportAssembler {
+
+    const val SCHEMA_VERSION = 4
+
+    data class Inputs(
+        val fileName: String,
+        val fileSha256Hex: String,
+        val fileSizeBytes: Long,
+        val codec: String,
+        val nativeWidth: Int,
+        val nativeHeight: Int,
+        val analyzerVersion: String,
+        val startedUtcMs: Long,
+        val finishedUtcMs: Long,
+        val values: Map&lt;String, ForensicValue&gt;,
+        val decision: FusionGate.Decision,
+        val engineLimitations: List&lt;LimitationNote&gt; = emptyList()
+    )
+
+    fun assemble(input: Inputs): String {
+        val blank = build(input, &quot;&quot;)
+        val hash = sha256Hex(blank.toByteArray(Charsets.UTF_8))
+        return build(input, hash)
+    }
+
+    private fun build(i: Inputs, reportHash: String): String {
+        val out = StringBuilder(24_000)
+        out.append(&quot;{\n&quot;)
+        field(out, 1, &quot;schemaVersion&quot;, SCHEMA_VERSION.toString(), true)
+        field(out, 1, &quot;analyzerVersion&quot;, i.analyzerVersion)
+        field(out, 1, &quot;reportSha256&quot;, reportHash)
+
+        out.append(&quot;  \&quot;subject\&quot;: {\n&quot;)
+        field(out, 2, &quot;fileName&quot;, i.fileName)
+        field(out, 2, &quot;fileSha256&quot;, i.fileSha256Hex)
+        field(out, 2, &quot;fileSizeBytes&quot;, i.fileSizeBytes.toString(), true)
+        field(out, 2, &quot;codec&quot;, i.codec)
+        field(out, 2, &quot;nativeWidth&quot;, i.nativeWidth.toString(), true)
+        field(out, 2, &quot;nativeHeight&quot;, i.nativeHeight.toString(), true, true)
+        out.append(&quot;  },\n&quot;)
+
+        out.append(&quot;  \&quot;timing\&quot;: {\n&quot;)
+        field(out, 2, &quot;startedUtcMs&quot;, i.startedUtcMs.toString(), true)
+        field(out, 2, &quot;finishedUtcMs&quot;, i.finishedUtcMs.toString(), true)
+        field(out, 2, &quot;durationMs&quot;, (i.finishedUtcMs - i.startedUtcMs).coerceAtLeast(0).toString(), true, true)
+        out.append(&quot;  },\n&quot;)
+
+        out.append(&quot;  \&quot;verdict\&quot;: {\n&quot;)
+        field(out, 2, &quot;case&quot;, i.decision.verdict.name)
+        field(out, 2, &quot;qualityGatePassed&quot;, i.decision.qualityGatePassed.toString(), true)
+        array(out, 2, &quot;positiveFamilies&quot;, i.decision.positiveFamilies.map { it.name }.sorted())
+        array(out, 2, &quot;negativeFamilies&quot;, i.decision.negativeFamilies.map { it.name }.sorted())
+        array(out, 2, &quot;inconclusiveFamilies&quot;, i.decision.inconclusiveFamilies.map { it.name }.sorted())
+        array(out, 2, &quot;reasoning&quot;, i.decision.reasoning, true)
+        out.append(&quot;  },\n&quot;)
+
+        out.append(&quot;  \&quot;cues\&quot;: [\n&quot;)
+        i.decision.cues.forEachIndexed { index, c -&gt;
+            out.append(&quot;    {\n&quot;)
+            field(out, 3, &quot;family&quot;, c.family.name)
+            field(out, 3, &quot;sourceKey&quot;, c.sourceKey)
+            field(out, 3, &quot;state&quot;, c.state.name)
+            field(out, 3, &quot;evidenceLabel&quot;, c.label.name)
+            field(out, 3, &quot;deciding&quot;, c.deciding.toString(), true)
+            field(out, 3, &quot;pixelVerified&quot;, c.pixelVerified.toString(), true)
+            field(out, 3, &quot;detail&quot;, c.detail, false, true)
+            out.append(&quot;    }&quot;)
+            out.append(if (index + 1 &lt; i.decision.cues.size) &quot;,\n&quot; else &quot;\n&quot;)
+        }
+        out.append(&quot;  ],\n&quot;)
+
+        out.append(&quot;  \&quot;regions\&quot;: [\n&quot;)
+        val regionIds = i.values.keys.asSequence()
+            .filter { it.startsWith(&quot;splice.region.&quot;) &amp;&amp; it.endsWith(&quot;.xNorm&quot;) }
+            .mapNotNull { it.split(&#x27;.&#x27;).getOrNull(2)?.toIntOrNull() }
+            .distinct()
+            .sorted()
+            .toList()
+        regionIds.forEachIndexed { index, id -&gt;
+            val p = &quot;splice.region.$id&quot;
+            out.append(&quot;    {\n&quot;)
+            field(out, 3, &quot;id&quot;, id.toString(), true)
+            valueField(out, 3, &quot;xNorm&quot;, i.values[&quot;$p.xNorm&quot;])
+            valueField(out, 3, &quot;yNorm&quot;, i.values[&quot;$p.yNorm&quot;])
+            valueField(out, 3, &quot;widthNorm&quot;, i.values[&quot;$p.widthNorm&quot;])
+            valueField(out, 3, &quot;heightNorm&quot;, i.values[&quot;$p.heightNorm&quot;])
+            valueField(out, 3, &quot;score&quot;, i.values[&quot;$p.score&quot;])
+            valueField(out, 3, &quot;cueFamilies&quot;, i.values[&quot;$p.cueFamilies&quot;], true)
+            out.append(&quot;    }&quot;)
+            out.append(if (index + 1 &lt; regionIds.size) &quot;,\n&quot; else &quot;\n&quot;)
+        }
+        out.append(&quot;  ],\n&quot;)
+
+        out.append(&quot;  \&quot;values\&quot;: [\n&quot;)
+        val keys = i.values.keys.sorted()
+        keys.forEachIndexed { index, key -&gt;
+            val value = i.values.getValue(key)
+            out.append(&quot;    {\n&quot;)
+            field(out, 3, &quot;key&quot;, key)
+            field(out, 3, &quot;evidenceLabel&quot;, value.label.name)
+            when (value) {
+                is ForensicValue.Numeric -&gt; {
+                    field(out, 3, &quot;type&quot;, &quot;numeric&quot;)
+                    field(out, 3, &quot;unit&quot;, value.unit)
+                    field(out, 3, &quot;value&quot;, number(value.value), true, true)
+                }
+                is ForensicValue.IntegerCount -&gt; {
+                    field(out, 3, &quot;type&quot;, &quot;integer&quot;)
+                    field(out, 3, &quot;value&quot;, value.value.toString(), true, true)
+                }
+                is ForensicValue.Categorical -&gt; {
+                    field(out, 3, &quot;type&quot;, &quot;categorical&quot;)
+                    field(out, 3, &quot;value&quot;, value.value, false, true)
+                }
+                is ForensicValue.Text -&gt; {
+                    field(out, 3, &quot;type&quot;, &quot;text&quot;)
+                    field(out, 3, &quot;value&quot;, value.value, false, true)
+                }
+                is ForensicValue.Flag -&gt; {
+                    field(out, 3, &quot;type&quot;, &quot;boolean&quot;)
+                    field(out, 3, &quot;value&quot;, value.value.toString(), true, true)
+                }
+                is ForensicValue.Absent -&gt; {
+                    field(out, 3, &quot;type&quot;, &quot;absent&quot;)
+                    field(out, 3, &quot;reason&quot;, value.reason, false, true)
+                }
+            }
+            out.append(&quot;    }&quot;)
+            out.append(if (index + 1 &lt; keys.size) &quot;,\n&quot; else &quot;\n&quot;)
+        }
+        out.append(&quot;  ],\n&quot;)
+
+        val limits = (i.decision.limitations + i.engineLimitations)
+            .distinctBy { Triple(it.code, it.message, it.affectsConclusion) }
+            .sortedWith(compareByDescending&lt;LimitationNote&gt; { it.affectsConclusion }.thenBy { it.code })
+        out.append(&quot;  \&quot;limitationNote\&quot;: [\n&quot;)
+        limits.forEachIndexed { index, l -&gt;
+            out.append(&quot;    {\n&quot;)
+            field(out, 3, &quot;code&quot;, l.code)
+            field(out, 3, &quot;affectsConclusion&quot;, l.affectsConclusion.toString(), true)
+            field(out, 3, &quot;message&quot;, l.message, false, true)
+            out.append(&quot;    }&quot;)
+            out.append(if (index + 1 &lt; limits.size) &quot;,\n&quot; else &quot;\n&quot;)
+        }
+        out.append(&quot;  ],\n&quot;)
+
+        out.append(&quot;  \&quot;policy\&quot;: {\n&quot;)
+        field(out, 2, &quot;defaultHypothesis&quot;, &quot;N — UNKNOWN_OR_INSUFFICIENT_EVIDENCE&quot;)
+        field(out, 2, &quot;metadataCeiling&quot;, &quot;UNVERIFIED unless a cryptographic verifier succeeds&quot;)
+        field(out, 2, &quot;negativeMeaning&quot;, &quot;NO_MANIPULATION_DETECTED is not proof of authenticity&quot;)
+        field(out, 2, &quot;probabilityPolicy&quot;, &quot;No uncalibrated authenticity or AI-generation percentage is emitted&quot;, false, true)
+        out.append(&quot;  }\n&quot;)
+        out.append(&quot;}\n&quot;)
+        return out.toString()
+    }
+
+    private fun valueField(
+        out: StringBuilder,
+        indent: Int,
+        key: String,
+        value: ForensicValue?,
+        last: Boolean = false
+    ) {
+        when (value) {
+            is ForensicValue.Numeric -&gt; field(out, indent, key, number(value.value), true, last)
+            is ForensicValue.IntegerCount -&gt; field(out, indent, key, value.value.toString(), true, last)
+            is ForensicValue.Flag -&gt; field(out, indent, key, value.value.toString(), true, last)
+            is ForensicValue.Categorical -&gt; field(out, indent, key, value.value, false, last)
+            is ForensicValue.Text -&gt; field(out, indent, key, value.value, false, last)
+            is ForensicValue.Absent, null -&gt; field(out, indent, key, &quot;null&quot;, true, last)
+        }
+    }
+
+    private fun field(
+        out: StringBuilder,
+        indent: Int,
+        key: String,
+        value: String,
+        raw: Boolean = false,
+        last: Boolean = false
+    ) {
+        repeat(indent) { out.append(&quot;  &quot;) }
+        out.append(&#x27;&quot;&#x27;).append(escape(key)).append(&quot;\&quot;: &quot;)
+        if (raw) out.append(value) else out.append(&#x27;&quot;&#x27;).append(escape(value)).append(&#x27;&quot;&#x27;)
+        out.append(if (last) &quot;\n&quot; else &quot;,\n&quot;)
+    }
+
+    private fun array(
+        out: StringBuilder,
+        indent: Int,
+        key: String,
+        values: List&lt;String&gt;,
+        last: Boolean = false
+    ) {
+        repeat(indent) { out.append(&quot;  &quot;) }
+        out.append(&#x27;&quot;&#x27;).append(escape(key)).append(&quot;\&quot;: [&quot;)
+        values.forEachIndexed { index, value -&gt;
+            out.append(&#x27;&quot;&#x27;).append(escape(value)).append(&#x27;&quot;&#x27;)
+            if (index + 1 &lt; values.size) out.append(&quot;, &quot;)
+        }
+        out.append(&#x27;]&#x27;).append(if (last) &quot;\n&quot; else &quot;,\n&quot;)
+    }
+
+    private fun number(value: Double): String {
+        require(value.isFinite())
+        return value.toString()
+    }
+
+    private fun escape(value: String): String {
+        val out = StringBuilder(value.length + 8)
+        for (c in value) {
+            when (c) {
+                &#x27;&quot;&#x27; -&gt; out.append(&quot;\\\&quot;&quot;)
+                &#x27;\\&#x27; -&gt; out.append(&quot;\\\\&quot;)
+                &#x27;\b&#x27; -&gt; out.append(&quot;\\b&quot;)
+                &#x27;\u000C&#x27; -&gt; out.append(&quot;\\f&quot;)
+                &#x27;\n&#x27; -&gt; out.append(&quot;\\n&quot;)
+                &#x27;\r&#x27; -&gt; out.append(&quot;\\r&quot;)
+                &#x27;\t&#x27; -&gt; out.append(&quot;\\t&quot;)
+                else -&gt; if (c.code &lt; 0x20) {
+                    out.append(String.format(&quot;\\u%04x&quot;, c.code))
+                } else {
+                    out.append(c)
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance(&quot;SHA-256&quot;).digest(bytes)
+        val out = StringBuilder(64)
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            out.append(&quot;0123456789abcdef&quot;[v ushr 4])
+            out.append(&quot;0123456789abcdef&quot;[v and 15])
+        }
+        return out.toString()
+    }
+}
+</code></pre>
+<hr/>
+<h2>64. <code>vault/PrnuVaultBridge.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.vault
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.engines.PrnuVault
+import java.io.File
+
+/**
+ * UI/pipeline adapter around the Part 2D PRNU vault. Keeping persistence here
+ * means the pure PRNU mathematics remains free of android.* imports.
+ */
+object PrnuVaultBridge {
+
+    data class MatchSummary(
+        val values: Map&lt;String, ForensicValue&gt;,
+        val matchedProfileId: String?
+    )
+
+    fun matchAgainstAll(
+        directory: File,
+        luma: FloatPlane,
+        threshold: Double = PrnuVault.DEFAULT_PCE_THRESHOLD
+    ): MatchSummary {
+        if (!directory.exists()) directory.mkdirs()
+        val files = directory.listFiles { f -&gt; f.isFile &amp;&amp; f.extension == &quot;prnu&quot; }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        if (files.isEmpty()) {
+            return MatchSummary(
+                linkedMapOf(
+                    &quot;prnu.decision&quot; to ForensicValue.Categorical(
+                        &quot;INCONCLUSIVE&quot;,
+                        EvidenceLabel.INSUFFICIENT_EVIDENCE
+                    ),
+                    &quot;prnu.limitation.0&quot; to ForensicValue.Text(
+                        &quot;No enrolled camera reference profile exists. Zero PCE is not reported.&quot;,
+                        EvidenceLabel.INSUFFICIENT_EVIDENCE
+                    )
+                ),
+                null
+            )
+        }
+
+        var best: PrnuVault.MatchResult? = null
+        var bestId: String? = null
+        for (file in files) {
+            val profile = PrnuVault.load(file)
+            val result = PrnuVault.match(profile, luma, threshold)
+            if (best == null || result.pce &gt; best!!.pce) {
+                best = result
+                bestId = profile.profileId
+            }
+        }
+        val r = best!!
+        val label = when (r.decision) {
+            PrnuVault.Decision.MATCH -&gt; EvidenceLabel.STATISTICALLY_INFERRED
+            PrnuVault.Decision.NO_MATCH,
+            PrnuVault.Decision.INCONCLUSIVE -&gt; EvidenceLabel.INCONCLUSIVE
+        }
+        return MatchSummary(
+            linkedMapOf(
+                &quot;prnu.decision&quot; to ForensicValue.Categorical(r.decision.name, label),
+                &quot;prnu.pce&quot; to ForensicValue.Numeric(r.pce, &quot;ratio&quot;, label),
+                &quot;prnu.ncc&quot; to ForensicValue.Numeric(r.ncc, &quot;correlation&quot;, label),
+                &quot;prnu.profileId&quot; to ForensicValue.Text(bestId ?: &quot;&quot;, label),
+                &quot;prnu.limitation.0&quot; to ForensicValue.Text(
+                    &quot;PRNU attribution is valid only against the enrolled reference set and does not independently determine editing.&quot;,
+                    EvidenceLabel.INCONCLUSIVE
+                )
+            ),
+            bestId
+        )
+    }
+}
+</code></pre>
+<hr/>
+<h2>65. <code>ui/LensProcessor.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.ui
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.engines.ElaEngine
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/** Pure display lenses. None of these arrays is fed back into forensic engines. */
+object LensProcessor {
+
+    enum class Lens {
+        ORIGINAL,
+        ELA,
+        NOISE_RESIDUAL,
+        AUTO_CONTRAST,
+        HISTOGRAM_EQUALIZED,
+        RED,
+        GREEN,
+        BLUE,
+        LEVEL_SWEEP,
+        LUMINANCE_GRADIENT
+    }
+
+    fun render(
+        original: Bitmap,
+        luma: FloatPlane,
+        red: FloatPlane,
+        green: FloatPlane,
+        blue: FloatPlane,
+        lens: Lens,
+        ela: ElaEngine.Result? = null
+    ): Bitmap {
+        if (lens == Lens.ORIGINAL) return original
+        val w = luma.width
+        val h = luma.height
+        val pixels = IntArray(w * h)
+        when (lens) {
+            Lens.ELA -&gt; {
+                val residual = ela?.residual ?: FloatArray(w * h)
+                val p99 = percentile(residual, 0.99).coerceAtLeast(1f)
+                for (i in pixels.indices) {
+                    val v = (255f * residual[i] / p99).roundToInt().coerceIn(0, 255)
+                    pixels[i] = Color.rgb(v, (v * 0.35).roundToInt(), 0)
+                }
+            }
+            Lens.NOISE_RESIDUAL -&gt; {
+                val residual = FloatArray(w * h)
+                for (y in 0 until h) for (x in 0 until w) {
+                    residual[y * w + x] = abs(
+                        luma[x, y] - 0.25f * (
+                            luma.getClamped(x - 1, y) + luma.getClamped(x + 1, y) +
+                                luma.getClamped(x, y - 1) + luma.getClamped(x, y + 1)
+                            )
+                    )
+                }
+                val p99 = percentile(residual, 0.99).coerceAtLeast(1f)
+                for (i in pixels.indices) {
+                    val v = (255f * residual[i] / p99).roundToInt().coerceIn(0, 255)
+                    pixels[i] = Color.rgb(v, v, v)
+                }
+            }
+            Lens.AUTO_CONTRAST -&gt; {
+                val low = percentile(luma.data, 0.01)
+                val high = percentile(luma.data, 0.99).coerceAtLeast(low + 1f)
+                for (i in pixels.indices) {
+                    val scale = ((luma.data[i] - low) / (high - low)).coerceIn(0f, 1f)
+                    pixels[i] = Color.rgb(
+                        (red.data[i] * scale).roundToInt().coerceIn(0, 255),
+                        (green.data[i] * scale).roundToInt().coerceIn(0, 255),
+                        (blue.data[i] * scale).roundToInt().coerceIn(0, 255)
+                    )
+                }
+            }
+            Lens.HISTOGRAM_EQUALIZED -&gt; {
+                val hist = IntArray(256)
+                for (v in luma.data) hist[v.toInt().coerceIn(0, 255)]++
+                val cdf = IntArray(256)
+                var sum = 0
+                for (i in hist.indices) {
+                    sum += hist[i]
+                    cdf[i] = sum
+                }
+                for (i in pixels.indices) {
+                    val v = (255.0 * cdf[luma.data[i].toInt().coerceIn(0, 255)] / luma.data.size)
+                        .roundToInt().coerceIn(0, 255)
+                    pixels[i] = Color.rgb(v, v, v)
+                }
+            }
+            Lens.RED, Lens.GREEN, Lens.BLUE -&gt; {
+                val selected = when (lens) {
+                    Lens.RED -&gt; red
+                    Lens.GREEN -&gt; green
+                    else -&gt; blue
+                }
+                for (i in pixels.indices) {
+                    val v = selected.data[i].roundToInt().coerceIn(0, 255)
+                    pixels[i] = when (lens) {
+                        Lens.RED -&gt; Color.rgb(v, 0, 0)
+                        Lens.GREEN -&gt; Color.rgb(0, v, 0)
+                        else -&gt; Color.rgb(0, 0, v)
+                    }
+                }
+            }
+            Lens.LEVEL_SWEEP -&gt; {
+                for (i in pixels.indices) {
+                    val v = luma.data[i].roundToInt().coerceIn(0, 255)
+                    val band = (v / 16) and 1
+                    pixels[i] = if (band == 0) Color.rgb(v, v / 4, 0) else Color.rgb(0, v / 3, v)
+                }
+            }
+            Lens.LUMINANCE_GRADIENT -&gt; {
+                val g = FloatArray(w * h)
+                for (y in 0 until h) for (x in 0 until w) {
+                    val gx = luma.getClamped(x + 1, y) - luma.getClamped(x - 1, y)
+                    val gy = luma.getClamped(x, y + 1) - luma.getClamped(x, y - 1)
+                    g[y * w + x] = sqrt((gx * gx + gy * gy).toDouble()).toFloat()
+                }
+                val p99 = percentile(g, 0.99).coerceAtLeast(1f)
+                for (i in pixels.indices) {
+                    val v = (255f * g[i] / p99).roundToInt().coerceIn(0, 255)
+                    pixels[i] = Color.rgb(v, v, v)
+                }
+            }
+            Lens.ORIGINAL -&gt; Unit
+        }
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun percentile(values: FloatArray, q: Double): Float {
+        if (values.isEmpty()) return 0f
+        val copy = values.copyOf()
+        copy.sort()
+        return copy[((copy.size - 1) * q.coerceIn(0.0, 1.0)).roundToInt()]
+    }
+}
+</code></pre>
+<hr/>
+<h2>66. <code>ui/PhotoDnaStudioController.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
+import android.net.Uri
+import com.example.armyalfa.photodna.bitstream.JpegBitstreamDctEngine
+import com.example.armyalfa.photodna.container.ContainerAnalyzer
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.dsp.PlaneFactory
+import com.example.armyalfa.photodna.engines.CfaParityEngine
+import com.example.armyalfa.photodna.engines.CopyMoveEngine
+import com.example.armyalfa.photodna.engines.ElaEngine
+import com.example.armyalfa.photodna.engines.HeteroscedasticNoiseEngine
+import com.example.armyalfa.photodna.engines.JpegGhostEngine
+import com.example.armyalfa.photodna.engines.JpegGridPhaseEngine
+import com.example.armyalfa.photodna.engines.LcaMtfEngine
+import com.example.armyalfa.photodna.engines.PerceptualHashEngine
+import com.example.armyalfa.photodna.engines.ResamplingDetector
+import com.example.armyalfa.photodna.engines.SpectralSignalEngine
+import com.example.armyalfa.photodna.engines.SteganographyEngine
+import com.example.armyalfa.photodna.fusion.FusionGate
+import com.example.armyalfa.photodna.fusion.SplicingLocalizationFusion
+import com.example.armyalfa.photodna.report.ForensicReportAssembler
+import com.example.armyalfa.photodna.vault.PrnuVaultBridge
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * Android orchestration boundary. Core contracts, parsers, DSP, engines,
+ * fusion, report and vault remain pure Kotlin.
+ */
+class PhotoDnaStudioController(private val context: Context) {
+
+    data class Output(
+        val originalBitmap: Bitmap,
+        val displayBitmap: Bitmap,
+        val input: ForensicImageInput,
+        val values: Map&lt;String, ForensicValue&gt;,
+        val decision: FusionGate.Decision,
+        val reportJson: String,
+        val ela: ElaEngine.Result?
+    )
+
+    suspend fun analyze(
+        uri: Uri,
+        displayName: String,
+        progress: (String) -&gt; Unit
+    ): Output {
+        val started = System.currentTimeMillis()
+        val staged = stageUri(uri)
+        try {
+            progress(&quot;Reading and hashing file&quot;)
+            val bytes = staged.readBytes()
+            val fileHash = ForensicReportAssembler.sha256Hex(bytes)
+
+            progress(&quot;Walking binary container&quot;)
+            val container = ContainerAnalyzer.analyze(bytes)
+
+            progress(&quot;Decoding native raster&quot;)
+            val bitmap = decodeNative(staged)
+            val width = bitmap.width
+            val height = bitmap.height
+            require(width.toLong() * height.toLong() &lt;= 48_000_000L) {
+                &quot;Raster ${width}x$height exceeds the 48 MP safety limit&quot;
+            }
+            val argb = IntArray(width * height)
+            bitmap.getPixels(argb, 0, width, 0, 0, width, height)
+
+            val registry = PixelBufferRegistry()
+            val planes = PlaneFactory.fromArgb(argb, width, height, registry, &quot;native:$fileHash&quot;)
+            argb.fill(0)
+
+            progress(&quot;Decoding JPEG coefficient stream&quot;)
+            val bitstreamValues = LinkedHashMap&lt;String, ForensicValue&gt;()
+            var estimatedQuality: Int? = null
+            if (container.codec.isJpeg) {
+                val result = JpegBitstreamDctEngine().decode(bytes)
+                estimatedQuality = result.qualityEstimate?.estimatedQuality
+                bitstreamValues.putAll(result.toForensicValues())
+            }
+
+            val input = ForensicImageInput(
+                codec = container.codec,
+                nativeWidth = width,
+                nativeHeight = height,
+                nativeLuma = planes.luma,
+                nativeRed = planes.red,
+                nativeGreen = planes.green,
+                nativeBlue = planes.blue,
+                registry = registry,
+                containerValues = container.values,
+                fileBytes = bytes,
+                estimatedJpegQuality = estimatedQuality,
+                decodedByRegionTiling = width.toLong() * height.toLong() &gt; 12_000_000L
+            )
+
+            val values = LinkedHashMap&lt;String, ForensicValue&gt;()
+            values.putAll(container.values)
+            values.putAll(bitstreamValues)
+
+            val engines = listOf(
+                &quot;Heteroscedastic noise&quot; to HeteroscedasticNoiseEngine(),
+                &quot;Resampling periodicity&quot; to ResamplingDetector(),
+                &quot;Copy-move affine RANSAC&quot; to CopyMoveEngine(),
+                &quot;LCA and MTF50&quot; to LcaMtfEngine(),
+                &quot;JPEG grid phase&quot; to JpegGridPhaseEngine(),
+                &quot;JPEG ghost sweep&quot; to JpegGhostEngine(),
+                &quot;CFA parity&quot; to CfaParityEngine(),
+                &quot;Spectral descriptors&quot; to SpectralSignalEngine(),
+                &quot;Perceptual hashes&quot; to PerceptualHashEngine(),
+                &quot;LSB screening&quot; to SteganographyEngine()
+            )
+            for ((name, engine) in engines) {
+                progress(name)
+                try {
+                    values.putAll(engine.analyze(input))
+                } catch (t: Throwable) {
+                    values[&quot;engine.${engine.descriptor.engineId}.state&quot;] =
+                        ForensicValue.Categorical(
+                            &quot;FAILED&quot;,
+                            com.example.armyalfa.photodna.contracts.EvidenceLabel.INSUFFICIENT_EVIDENCE
+                        )
+                    values[&quot;engine.${engine.descriptor.engineId}.error&quot;] =
+                        ForensicValue.Text(
+                            &quot;${t::class.java.simpleName}: ${t.message ?: &quot;no message&quot;}&quot;,
+                            com.example.armyalfa.photodna.contracts.EvidenceLabel.INSUFFICIENT_EVIDENCE
+                        )
+                }
+            }
+
+            val elaEngine = ElaEngine()
+            val ela = if (input.codec.isJpeg) {
+                progress(&quot;ELA visualization&quot;)
+                elaEngine.analyzePlane(
+                    input.nativeLuma,
+                    registry,
+                    estimatedQuality?.coerceIn(50, 96) ?: 85
+                )
+            } else null
+            values.putAll(elaEngine.analyze(input))
+
+            progress(&quot;PRNU reference matching&quot;)
+            values.putAll(
+                PrnuVaultBridge.matchAgainstAll(
+                    File(context.filesDir, &quot;photodna/prnu&quot;),
+                    input.nativeLuma
+                ).values
+            )
+
+            progress(&quot;Region-level cue fusion&quot;)
+            val regions = SplicingLocalizationFusion.fuse(values)
+            SplicingLocalizationFusion.appendValues(values, regions)
+
+            progress(&quot;Fail-closed case fusion&quot;)
+            val decision = FusionGate().decide(values, width, height)
+            val finished = System.currentTimeMillis()
+            val report = ForensicReportAssembler.assemble(
+                ForensicReportAssembler.Inputs(
+                    displayName,
+                    fileHash,
+                    bytes.size.toLong(),
+                    input.codec.name,
+                    width,
+                    height,
+                    &quot;4.0.0-full&quot;,
+                    started,
+                    finished,
+                    values,
+                    decision
+                )
+            )
+
+            return Output(
+                bitmap,
+                bitmap,
+                input,
+                values,
+                decision,
+                report,
+                ela
+            )
+        } finally {
+            staged.delete()
+        }
+    }
+
+    fun renderLens(output: Output, lens: LensProcessor.Lens): Bitmap =
+        LensProcessor.render(
+            output.originalBitmap,
+            output.input.nativeLuma,
+            output.input.nativeRed,
+            output.input.nativeGreen,
+            output.input.nativeBlue,
+            lens,
+            output.ela
+        )
+
+    fun exportReport(report: String): File {
+        val directory = File(context.filesDir, &quot;photodna/reports&quot;)
+        directory.mkdirs()
+        val file = File(directory, &quot;photodna-${System.currentTimeMillis()}.json&quot;)
+        file.writeText(report, Charsets.UTF_8)
+        return file
+    }
+
+    private fun stageUri(uri: Uri): File {
+        val directory = File(context.cacheDir, &quot;photodna-staging&quot;)
+        directory.mkdirs()
+        val file = File.createTempFile(&quot;case-&quot;, &quot;.bin&quot;, directory)
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input -&gt;
+                FileOutputStream(file).use { output -&gt;
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n &lt; 0) break
+                        output.write(buffer, 0, n)
+                    }
+                }
+            } ?: error(&quot;ContentResolver returned null for $uri&quot;)
+            return file
+        } catch (t: Throwable) {
+            file.delete()
+            throw t
+        }
+    }
+
+    @Suppress(&quot;DEPRECATION&quot;)
+    private fun decodeNative(file: File): Bitmap {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        require(bounds.outWidth &gt; 0 &amp;&amp; bounds.outHeight &gt; 0) {
+            &quot;Android decoder found no raster dimensions&quot;
+        }
+        val pixels = bounds.outWidth.toLong() * bounds.outHeight
+        if (pixels &lt;= 12_000_000L) {
+            return BitmapFactory.decodeFile(
+                file.absolutePath,
+                BitmapFactory.Options().apply {
+                    inSampleSize = 1
+                    inScaled = false
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+            ) ?: error(&quot;Native decoder returned null&quot;)
+        }
+
+        /*
+         * BitmapRegionDecoder is used for the &gt;12 MP path. Android cannot expose
+         * one mutable tiled bitmap without allocating the final raster, so the
+         * destination is allocated once and each 1024-row strip is decoded and
+         * copied immediately. Peak transient memory is one strip, not a second
+         * full image. Forensic engines still receive one exact 1:1 raster.
+         */
+        val destination = Bitmap.createBitmap(
+            bounds.outWidth,
+            bounds.outHeight,
+            Bitmap.Config.ARGB_8888
+        )
+        val decoder = BitmapRegionDecoder.newInstance(file.absolutePath, false)
+            ?: error(&quot;BitmapRegionDecoder returned null&quot;)
+        try {
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = 1
+                inScaled = false
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            var y = 0
+            while (y &lt; bounds.outHeight) {
+                val bottom = minOf(bounds.outHeight, y + 1024)
+                val strip = decoder.decodeRegion(
+                    Rect(0, y, bounds.outWidth, bottom),
+                    options
+                ) ?: error(&quot;Region decoder failed for rows $y..$bottom&quot;)
+                val canvas = android.graphics.Canvas(destination)
+                canvas.drawBitmap(strip, 0f, y.toFloat(), null)
+                strip.recycle()
+                y = bottom
+            }
+        } finally {
+            decoder.recycle()
+        }
+        return destination
+    }
+}
+
+/**
+ * Adapter required only if Part 1B did not already expose a flat map.
+ * Rename source members here if the Part 1B result uses different property
+ * names; no other file touches the bitstream result.
+ */
+private fun com.example.armyalfa.photodna.bitstream.JpegBitstreamResult.toForensicValues():
+    Map&lt;String, ForensicValue&gt; {
+    val m = LinkedHashMap&lt;String, ForensicValue&gt;()
+    m[&quot;bitstream.state&quot;] = ForensicValue.Categorical(
+        status.name,
+        com.example.armyalfa.photodna.contracts.EvidenceLabel.DIRECTLY_CALCULATED
+    )
+    qualityEstimate?.let {
+        m[&quot;bitstream.quality.estimated&quot;] = ForensicValue.IntegerCount(
+            it.estimatedQuality.toLong(),
+            com.example.armyalfa.photodna.contracts.EvidenceLabel.STATISTICALLY_INFERRED
+        )
+    }
+    scanReport?.let {
+        m[&quot;bitstream.blocksDecoded&quot;] = ForensicValue.IntegerCount(
+            it.blocksDecoded,
+            com.example.armyalfa.photodna.contracts.EvidenceLabel.DIRECTLY_CALCULATED
+        )
+        m[&quot;bitstream.restartSyncLosses&quot;] = ForensicValue.IntegerCount(
+            it.restartSyncLosses,
+            com.example.armyalfa.photodna.contracts.EvidenceLabel.DIRECTLY_CALCULATED
+        )
+    }
+    return m
+}
+</code></pre>
+<hr/>
+<h2>67. <code>ui/PhotoDnaStudioScreen.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.ui
+
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.fusion.FusionGate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Exact standalone entry point required by the integration contract. */
+@Composable
+fun PhotoDnaStudioScreen(onBack: () -&gt; Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val controller = remember { PhotoDnaStudioController(context.applicationContext) }
+
+    var output by remember { mutableStateOf&lt;PhotoDnaStudioController.Output?&gt;(null) }
+    var phase by remember { mutableStateOf(&quot;Open an image to begin&quot;) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf&lt;String?&gt;(null) }
+    var selectedLens by remember { mutableStateOf(LensProcessor.Lens.ORIGINAL) }
+    var shownBitmap by remember { mutableStateOf&lt;Bitmap?&gt;(null) }
+
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? -&gt;
+        if (uri != null) {
+            scope.launch {
+                busy = true
+                error = null
+                output = null
+                shownBitmap = null
+                selectedLens = LensProcessor.Lens.ORIGINAL
+                try {
+                    val result = withContext(Dispatchers.Default) {
+                        controller.analyze(uri, uri.lastPathSegment ?: &quot;case-image&quot;) {
+                            phase = it
+                        }
+                    }
+                    output = result
+                    shownBitmap = result.originalBitmap
+                    phase = &quot;Analysis complete&quot;
+                } catch (t: Throwable) {
+                    error = &quot;${t::class.java.simpleName}: ${t.message ?: &quot;no message&quot;}&quot;
+                    phase = &quot;Analysis failed&quot;
+                } finally {
+                    busy = false
+                }
+            }
+        }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0D1117))
+            .padding(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = onBack) { Text(&quot;Back&quot;) }
+            Spacer(Modifier.weight(1f))
+            Text(
+                &quot;PHOTO DNA&quot;,
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp
+            )
+            Spacer(Modifier.weight(1f))
+            Button(
+                enabled = !busy,
+                onClick = { picker.launch(arrayOf(&quot;image/*&quot;)) }
+            ) { Text(&quot;Open&quot;) }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (busy) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.padding(end = 12.dp))
+                Text(phase, color = Color.White)
+            }
+            return@Column
+        }
+
+        error?.let {
+            Card(Modifier.fillMaxWidth()) {
+                Text(
+                    it,
+                    Modifier.padding(12.dp),
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            return@Column
+        }
+
+        val result = output
+        if (result == null) {
+            Text(phase, color = Color(0xFFB8C0CC))
+            return@Column
+        }
+
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+        ) {
+            VerdictCard(result.decision)
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+            ) {
+                LensProcessor.Lens.entries.forEach { lens -&gt;
+                    FilterChip(
+                        selected = lens == selectedLens,
+                        onClick = {
+                            selectedLens = lens
+                            shownBitmap = controller.renderLens(result, lens)
+                        },
+                        label = { Text(lens.name.replace(&#x27;_&#x27;, &#x27; &#x27;), fontSize = 11.sp) },
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Magnifier(shownBitmap ?: result.originalBitmap, result.values)
+            Spacer(Modifier.height(10.dp))
+            CueCard(result.decision)
+            Spacer(Modifier.height(10.dp))
+            RegionCard(result.values)
+            Spacer(Modifier.height(10.dp))
+
+            Button(
+                onClick = {
+                    val file = controller.exportReport(result.reportJson)
+                    phase = &quot;Report saved: ${file.absolutePath}&quot;
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(&quot;Save schema-4 JSON report&quot;) }
+
+            Text(
+                phase,
+                color = Color(0xFFB8C0CC),
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun VerdictCard(decision: FusionGate.Decision) {
+    val colour = when (decision.verdict) {
+        FusionGate.CaseVerdict.MANIPULATION_SUPPORTED -&gt; Color(0xFFFF6B6B)
+        FusionGate.CaseVerdict.NO_MANIPULATION_DETECTED -&gt; Color(0xFF58D68D)
+        FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE -&gt; Color(0xFFFFD166)
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text(
+                decision.verdict.name.replace(&#x27;_&#x27;, &#x27; &#x27;),
+                color = colour,
+                fontWeight = FontWeight.Bold,
+                fontSize = 19.sp
+            )
+            decision.reasoning.forEach { Text(&quot;• $it&quot;, fontSize = 12.sp) }
+        }
+    }
+}
+
+@Composable
+private fun CueCard(decision: FusionGate.Decision) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text(&quot;Evidence cues&quot;, fontWeight = FontWeight.SemiBold)
+            decision.cues.forEach {
+                Text(
+                    &quot;${it.family}: ${it.state} • ${it.label}&quot; +
+                        if (it.deciding) &quot;&quot; else &quot; • contextual&quot;,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RegionCard(values: Map&lt;String, ForensicValue&gt;) {
+    val count = (values[&quot;splice.regionCount&quot;] as? ForensicValue.IntegerCount)?.value ?: 0L
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text(&quot;Localized regions: $count&quot;, fontWeight = FontWeight.SemiBold)
+            for (i in 0 until count.toInt()) {
+                val p = &quot;splice.region.$i&quot;
+                val families = (values[&quot;$p.cueFamilies&quot;] as? ForensicValue.Text)?.value ?: &quot;&quot;
+                val score = (values[&quot;$p.score&quot;] as? ForensicValue.Numeric)?.value
+                Text(
+                    &quot;Region $i • ${families.ifBlank { &quot;single cue&quot; }} • &quot; +
+                        &quot;support ${score?.let { &quot;%.2f&quot;.format(it) } ?: &quot;n/a&quot;}&quot;,
+                    fontSize = 11.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun Magnifier(
+    bitmap: Bitmap,
+    values: Map&lt;String, ForensicValue&gt;
+) {
+    var scale by remember(bitmap) { mutableFloatStateOf(1f) }
+    var offset by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    val aspect = bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1)
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .aspectRatio(aspect.coerceIn(0.45f, 2.2f))
+            .background(Color.Black)
+            .pointerInput(bitmap) {
+                detectTransformGestures { _, pan, zoom, _ -&gt;
+                    scale = (scale * zoom).coerceIn(1f, 16f)
+                    offset += pan
+                }
+            }
+    ) {
+        Image(
+            bitmap.asImageBitmap(),
+            &quot;Forensic lens&quot;,
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y
+                ),
+            contentScale = ContentScale.Fit
+        )
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y
+                )
+        ) {
+            var i = 0
+            while (true) {
+                val p = &quot;splice.region.$i&quot;
+                val x = (values[&quot;$p.xNorm&quot;] as? ForensicValue.Numeric)?.value ?: break
+                val y = (values[&quot;$p.yNorm&quot;] as? ForensicValue.Numeric)?.value ?: break
+                val w = (values[&quot;$p.widthNorm&quot;] as? ForensicValue.Numeric)?.value ?: break
+                val h = (values[&quot;$p.heightNorm&quot;] as? ForensicValue.Numeric)?.value ?: break
+                val score = (values[&quot;$p.score&quot;] as? ForensicValue.Numeric)?.value ?: 0.0
+                drawRect(
+                    Color(1f, 0.15f, 0.05f, (0.18 + 0.35 * score).toFloat()),
+                    Offset((x * size.width).toFloat(), (y * size.height).toFloat()),
+                    Size((w * size.width).toFloat(), (h * size.height).toFloat())
+                )
+                i++
+            }
+        }
+        Text(
+            &quot;×${&quot;%.1f&quot;.format(scale)}&quot;,
+            color = Color.White,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .background(Color(0x99000000))
+                .padding(5.dp),
+            fontSize = 11.sp
+        )
+    }
+}
+</code></pre>
+<hr/>
+<h2>68. <code>INTEGRATION_GUIDE.md</code></h2>
+<pre><code class="language-markdown"># PHOTO DNA Binary &amp; Signal Forensic Studio — integration
+
+## Build contract
+
+- compileSdk 36
+- targetSdk 36
+- minSdk 26
+- Kotlin 2.2.10
+- JVM 17
+- Package root: `com.example.armyalfa.photodna`
+- No OpenCV, TensorFlow Lite, ONNX Runtime, FFmpeg or third-party mathematics library
+- Entry point: `PhotoDnaStudioScreen(onBack: () -&gt; Unit)`
+
+## Source placement
+
+Copy every production file from Parts 1A–4 under:
+
+`app/src/main/java/com/example/armyalfa/photodna/`
+
+Copy every JUnit file under:
+
+`app/src/test/java/com/example/armyalfa/photodna/`
+
+Replace, rather than duplicate:
+
+- `contracts/ForensicContracts.kt`
+- `contracts/ForensicImageInput.kt`
+- the geometry half of `dsp/PixelBufferRegistry.kt` with `dsp/PixelGeometry.kt`
+- `fusion/FusionGate.kt`
+- `report/ForensicReportAssembler.kt`
+- Part 3 `ForensicStudioViewModel.kt` and `ForensicStudioScreen.kt`
+
+Delete Part 3 `FastFourierTransformAddenda.kt` and
+`RobustStatisticsAddenda.kt` if those members already exist in the Part 2A
+objects. Keep one implementation of each signature, never both.
+
+## MainActivity wiring
+
+```kotlin
+import com.example.armyalfa.photodna.ui.PhotoDnaStudioScreen
+
+when (currentScreen) {
+    AppScreen.PHOTO_DNA -&gt; PhotoDnaStudioScreen(
+        onBack = { currentScreen = AppScreen.MAIN }
+    )
+    else -&gt; MainScreen()
+}
+</code></pre>
+<p>No new bottom tab is required. Route to <code>AppScreen.PHOTO_DNA</code> from the existing
+feature entry.</p>
+<h2>Storage and privacy</h2>
+<p>The picker uses Android <code>OpenDocument</code>, so no broad storage permission is
+needed. Input is copied into:</p>
+<p><code>cacheDir/photodna-staging/</code></p>
+<p>The staged file is deleted in a <code>finally</code> block after analysis. PRNU profiles
+are private app files under:</p>
+<p><code>filesDir/photodna/prnu/</code></p>
+<p>JSON reports are private app files under:</p>
+<p><code>filesDir/photodna/reports/</code></p>
+<p>To share a report outside the app, add a normal <code>FileProvider</code>; do not expose
+the private directory directly and do not upload case images.</p>
+<h2>Native-resolution path</h2>
+<p>Images up to 12 MP decode once with <code>inSampleSize=1</code>. Larger images use
+<code>BitmapRegionDecoder</code> in 1024-row strips and copy each strip into one native
+ARGB destination. No preview raster is supplied to any engine. The hard safety
+limit is 48 MP.</p>
+<p>The final 48 MP ARGB raster itself needs about 192 MB. Devices whose heap
+cannot hold that raster must run the same engines through a streaming tile
+provider. The delivered strip decoder removes the second full-raster decode,
+but it cannot remove the one final raster required by the present engine API.</p>
+<h2>PRNU enrolment</h2>
+<p><code>PrnuVault</code> requires at least two flat-field or naturally textured images from
+the same device before a profile can be trusted. Enrolment must reject:</p>
+<ul>
+<li>screenshots</li>
+<li>social-media downloads</li>
+<li>edited or resized files</li>
+<li>clipped frames</li>
+<li>heavily compressed JPEGs</li>
+<li>mixed camera devices</li>
+</ul>
+<p>The vault reports <code>INCONCLUSIVE</code> when no reference profile exists. It never
+writes a fake PCE/NCC of zero.</p>
+<h2>Report interpretation</h2>
+<ul>
+<li><code>MANIPULATION_SUPPORTED</code>: the configured corroboration gate passed.</li>
+<li><code>NO_MANIPULATION_DETECTED</code>: applicable engines did not find a supported cue.
+It does not mean authentic or camera-original.</li>
+<li><code>INSUFFICIENT_EVIDENCE</code>: hypothesis N. This is the default and expected
+result when coverage, quality, references or corroboration are inadequate.</li>
+<li>Embedded metadata remains <code>UNVERIFIED</code> unless cryptographic signature
+verification succeeds.</li>
+<li>ELA, LSB and generic spectral outputs are contextual and never decide.</li>
+</ul>
+<h2>Required pre-release commands</h2>
+<pre><code class="language-text">./gradlew clean
+./gradlew :app:compileDebugKotlin
+./gradlew :app:testDebugUnitTest
+./gradlew :app:lintDebug
+./gradlew :app:assembleDebug
+</code></pre>
+<p>Resolve every compiler warning caused by a Part 1B/2D member-name mismatch at
+the single adapter point named in Part 4. Do not weaken a scientific gate merely
+to make a test pass.</p>
+<h2>69. <code>proguard-rules.pro</code> and Gradle wiring</h2>
+<p>Append to <code>app/proguard-rules.pro</code>:</p></div></body></html>

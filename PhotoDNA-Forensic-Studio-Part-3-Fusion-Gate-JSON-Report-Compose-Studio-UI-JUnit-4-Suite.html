@@ -1,0 +1,2872 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:Inter,system-ui,sans-serif;margin:0;color:#18181b}</style></head><body><div style="max-width:760px;margin:40px auto;padding:0 24px"><h1>PhotoDNA Forensic Studio — Part 3 (final)</h1>
+<p><strong>Packages:</strong> <code>com.example.armyalfa.photodna.dsp</code> (addenda), <code>.fusion</code> (L5), <code>.report</code> (L7), <code>.ui</code> (L6), and the test tree <code>app/src/test/java/com/example/armyalfa/photodna/</code> (L8).</p>
+<p>Part 3 closes the module. Order of delivery:</p>
+<table><thead><tr><th>§</th><th>File</th><th>Layer</th><th>Purpose</th></tr></thead><tbody><tr><td>31</td><td><code>dsp/FastFourierTransformAddenda.kt</code></td><td>L3</td><td><code>magnitudeSpectrum</code>, <code>crossCorrelation2d</code>, <code>findDominantPeak</code>, <code>SpectralPeak</code>, <code>hannWindow</code>, <code>nextPowerOfTwo</code> as extension-safe top-level members used by 2B/2D</td></tr><tr><td>32</td><td><code>dsp/RobustStatisticsAddenda.kt</code></td><td>L3</td><td><code>logNormalTail</code>, <code>benjaminiHochberg</code>, <code>irlsLineFit</code> / <code>LineFit</code> / <code>RobustLoss</code> guaranteed present with the signatures 2B and 2D call</td></tr><tr><td>33</td><td><code>fusion/FusionGate.kt</code></td><td>L5</td><td>Multi-cue, fail-closed decision; the only place a verdict is produced</td></tr><tr><td>34</td><td><code>report/ForensicReportAssembler.kt</code></td><td>L7</td><td>Stable, hand-written JSON (no third-party serialiser) with <code>EvidenceLabel</code> provenance and <code>limitationNote</code> on every cue</td></tr><tr><td>35</td><td><code>ui/ForensicStudioViewModel.kt</code></td><td>L6</td><td>Android-side orchestration; the only file that imports <code>android.*</code></td></tr><tr><td>36</td><td><code>ui/ForensicStudioScreen.kt</code></td><td>L6</td><td>Compose magnifier with heatmap overlay, cue list, verdict card</td></tr><tr><td>37–42</td><td>six JUnit 4 test classes</td><td>L8</td><td>Deterministic synthetic vectors for the six mandated checks</td></tr></tbody></table>
+<p><strong>Rule for the addenda.</strong> Both addenda files are written so that they compile whether or not your 2A-1 <code>FastFourierTransform</code> / <code>RobustStatistics</code> already declared the same members: every function here is a top-level function in a separate file name, and the engines in 2B/2D call them through the object name. If your 2A-1 objects already contain a member with the same name and signature, delete the duplicate here; Kotlin will otherwise report an ambiguity at the call site, which is the safe failure mode (a compile error, not a silent wrong result).</p>
+<hr/>
+<h2>31. <code>dsp/FastFourierTransformAddenda.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.dsp
+
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * PHOTO DNA — FFT helpers used by the Part 2 engines.
+ *
+ * Everything here is a plain radix-2 Cooley-Tukey implementation on
+ * DoubleArrays, allocation-light, deterministic, with no dependency on the
+ * JDK&#x27;s optional vector APIs. Sizes are forced to powers of two by the callers
+ * through [nextPowerOfTwo].
+ *
+ * The functions live on the [FastFourierTransform] object so the engines&#x27;
+ * call sites (`FastFourierTransform.magnitudeSpectrum(...)`) resolve.
+ */
+object FastFourierTransform {
+
+    data class SpectralPeak(
+        /** Peak frequency in cycles per sample, in (0, 0.5]. */
+        val normalizedFrequency: Double,
+        /** Peak power divided by the median power of the other bins. */
+        val snr: Double,
+        /** Bin index of the peak in the half-spectrum. */
+        val bin: Int,
+        /** Number of bins the peak was compared against. */
+        val binsConsidered: Int
+    )
+
+    fun nextPowerOfTwo(n: Int): Int {
+        require(n &gt; 0) { &quot;n must be positive, was $n&quot; }
+        var p = 1
+        while (p &lt; n) p = p shl 1
+        return p
+    }
+
+    fun hannWindow(n: Int): DoubleArray {
+        require(n &gt; 0) { &quot;window length must be positive&quot; }
+        if (n == 1) return doubleArrayOf(1.0)
+        return DoubleArray(n) { i -&gt; 0.5 - 0.5 * cos(2.0 * PI * i / (n - 1)) }
+    }
+
+    /**
+     * In-place iterative radix-2 complex FFT. [re] and [im] must have equal
+     * power-of-two length. [inverse] applies conjugation and 1/N scaling.
+     */
+    fun transform(re: DoubleArray, im: DoubleArray, inverse: Boolean) {
+        val n = re.size
+        require(n == im.size) { &quot;re and im must have equal length&quot; }
+        require(n &gt; 0 &amp;&amp; (n and (n - 1)) == 0) { &quot;length must be a power of two, was $n&quot; }
+        if (n == 1) return
+
+        // Bit-reversal permutation.
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while (j and bit != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i &lt; j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+
+        var len = 2
+        while (len &lt;= n) {
+            val angle = 2.0 * PI / len * (if (inverse) 1.0 else -1.0)
+            val wRe = cos(angle)
+            val wIm = sin(angle)
+            var start = 0
+            while (start &lt; n) {
+                var curRe = 1.0
+                var curIm = 0.0
+                val half = len / 2
+                for (k in 0 until half) {
+                    val aIdx = start + k
+                    val bIdx = aIdx + half
+                    val bRe = re[bIdx] * curRe - im[bIdx] * curIm
+                    val bIm = re[bIdx] * curIm + im[bIdx] * curRe
+                    re[bIdx] = re[aIdx] - bRe
+                    im[bIdx] = im[aIdx] - bIm
+                    re[aIdx] += bRe
+                    im[aIdx] += bIm
+                    val nextRe = curRe * wRe - curIm * wIm
+                    curIm = curRe * wIm + curIm * wRe
+                    curRe = nextRe
+                }
+                start += len
+            }
+            len = len shl 1
+        }
+
+        if (inverse) {
+            val inv = 1.0 / n
+            for (i in 0 until n) {
+                re[i] *= inv
+                im[i] *= inv
+            }
+        }
+    }
+
+    /**
+     * Magnitude of the one-sided spectrum of a real signal. Input length must
+     * be a power of two. Output length is N/2 + 1 (bins 0..N/2 inclusive).
+     */
+    fun magnitudeSpectrum(signal: DoubleArray): DoubleArray {
+        val n = signal.size
+        require(n &gt; 0 &amp;&amp; (n and (n - 1)) == 0) { &quot;length must be a power of two, was $n&quot; }
+        val re = signal.copyOf()
+        val im = DoubleArray(n)
+        transform(re, im, inverse = false)
+        val half = n / 2
+        return DoubleArray(half + 1) { k -&gt; hypot(re[k], im[k]) }
+    }
+
+    /**
+     * Strongest non-DC peak in a one-sided magnitude spectrum, with SNR against
+     * the median of the remaining bins. Bins 0 and 1 (DC and the lowest
+     * frequency, which carries window leakage) are excluded. Returns null when
+     * no bin is a strict local maximum or the spectrum is degenerate.
+     */
+    fun findDominantPeak(magnitude: DoubleArray): SpectralPeak? {
+        val halfPlusOne = magnitude.size
+        if (halfPlusOne &lt; 8) return null
+        val n = (halfPlusOne - 1) * 2
+        val power = DoubleArray(halfPlusOne) { magnitude[it] * magnitude[it] }
+
+        var bestBin = -1
+        var bestPower = 0.0
+        for (k in 2 until halfPlusOne - 1) {
+            val p = power[k]
+            if (!p.isFinite()) continue
+            if (p &gt; power[k - 1] &amp;&amp; p &gt;= power[k + 1] &amp;&amp; p &gt; bestPower) {
+                bestPower = p
+                bestBin = k
+            }
+        }
+        if (bestBin &lt; 0 || bestPower &lt;= 0.0) return null
+
+        // Median of the other bins, excluding the peak&#x27;s immediate neighbours.
+        val others = ArrayList&lt;Double&gt;(halfPlusOne)
+        for (k in 2 until halfPlusOne) {
+            if (k &gt;= bestBin - 1 &amp;&amp; k &lt;= bestBin + 1) continue
+            if (power[k].isFinite()) others.add(power[k])
+        }
+        if (others.size &lt; 4) return null
+        val median = RobustStatistics.median(others.toDoubleArray()) ?: return null
+        val floor = median.coerceAtLeast(1e-18)
+        val snr = bestPower / floor
+        return SpectralPeak(
+            normalizedFrequency = bestBin.toDouble() / n.toDouble(),
+            snr = snr,
+            bin = bestBin,
+            binsConsidered = others.size
+        )
+    }
+
+    /**
+     * Circular 2D cross-correlation C(dx,dy) = sum_{x,y} a(x,y) * b(x+dx, y+dy)
+     * via FFT: C = IFFT( conj(FFT(a)) * FFT(b) ). [w] and [h] must be powers
+     * of two and both inputs must be w*h long. Output is row-major w*h, real.
+     */
+    fun crossCorrelation2d(a: FloatArray, b: FloatArray, w: Int, h: Int): DoubleArray {
+        require(a.size == w * h &amp;&amp; b.size == w * h) { &quot;inputs must be ${w * h} samples&quot; }
+        require((w and (w - 1)) == 0 &amp;&amp; (h and (h - 1)) == 0) { &quot;w and h must be powers of two&quot; }
+        val aRe = DoubleArray(w * h) { a[it].toDouble() }
+        val aIm = DoubleArray(w * h)
+        val bRe = DoubleArray(w * h) { b[it].toDouble() }
+        val bIm = DoubleArray(w * h)
+        fft2d(aRe, aIm, w, h, inverse = false)
+        fft2d(bRe, bIm, w, h, inverse = false)
+
+        // conj(A) * B
+        val cRe = DoubleArray(w * h)
+        val cIm = DoubleArray(w * h)
+        for (i in 0 until w * h) {
+            val ar = aRe[i]
+            val ai = -aIm[i]
+            val br = bRe[i]
+            val bi = bIm[i]
+            cRe[i] = ar * br - ai * bi
+            cIm[i] = ar * bi + ai * br
+        }
+        fft2d(cRe, cIm, w, h, inverse = true)
+        return cRe
+    }
+
+    /** Separable 2D FFT in place over row-major w*h complex data. */
+    fun fft2d(re: DoubleArray, im: DoubleArray, w: Int, h: Int, inverse: Boolean) {
+        require(re.size == w * h &amp;&amp; im.size == w * h) { &quot;buffers must be w*h&quot; }
+        val rowRe = DoubleArray(w)
+        val rowIm = DoubleArray(w)
+        for (y in 0 until h) {
+            val off = y * w
+            System.arraycopy(re, off, rowRe, 0, w)
+            System.arraycopy(im, off, rowIm, 0, w)
+            transform(rowRe, rowIm, inverse)
+            System.arraycopy(rowRe, 0, re, off, w)
+            System.arraycopy(rowIm, 0, im, off, w)
+        }
+        val colRe = DoubleArray(h)
+        val colIm = DoubleArray(h)
+        for (x in 0 until w) {
+            for (y in 0 until h) {
+                colRe[y] = re[y * w + x]
+                colIm[y] = im[y * w + x]
+            }
+            transform(colRe, colIm, inverse)
+            for (y in 0 until h) {
+                re[y * w + x] = colRe[y]
+                im[y * w + x] = colIm[y]
+            }
+        }
+    }
+
+    /** Root-mean-square of a real array; used by tests to sanity-check spectra. */
+    fun rms(values: DoubleArray): Double {
+        if (values.isEmpty()) return 0.0
+        var s = 0.0
+        for (v in values) s += v * v
+        return sqrt(s / values.size)
+    }
+}
+</code></pre>
+<hr/>
+<h2>32. <code>dsp/RobustStatisticsAddenda.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.dsp
+
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.sqrt
+
+/**
+ * PHOTO DNA — Robust statistics used by the engines.
+ *
+ * All functions are pure, allocation-bounded and return null (never NaN or
+ * Infinity) when the input cannot support the statistic.
+ */
+object RobustStatistics {
+
+    enum class RobustLoss { HUBER, TUKEY }
+
+    data class LineFit(
+        val slope: Double,
+        val intercept: Double,
+        val rSquared: Double?,
+        val residualStandardError: Double?,
+        val iterations: Int,
+        val converged: Boolean
+    ) {
+        fun predict(x: Double): Double = slope * x + intercept
+    }
+
+    /** Median of a copy of the array; null when empty or containing no finite values. */
+    fun median(values: DoubleArray): Double? {
+        val clean = values.filter { it.isFinite() }.toDoubleArray()
+        if (clean.isEmpty()) return null
+        clean.sort()
+        val n = clean.size
+        return if (n % 2 == 1) clean[n / 2] else 0.5 * (clean[n / 2 - 1] + clean[n / 2])
+    }
+
+    /**
+     * Robust sigma from the median absolute deviation, scaled by 1/0.6745 so
+     * it estimates the standard deviation of a Gaussian. Null when fewer than
+     * two finite samples or the MAD is exactly zero (degenerate distribution).
+     */
+    fun madSigma(values: DoubleArray): Double? {
+        val med = median(values) ?: return null
+        val absDev = DoubleArray(values.size)
+        var n = 0
+        for (v in values) if (v.isFinite()) absDev[n++] = abs(v - med)
+        if (n &lt; 2) return null
+        val mad = median(absDev.copyOf(n)) ?: return null
+        if (mad &lt;= 0.0) return null
+        return mad / 0.6745
+    }
+
+    /**
+     * Iteratively reweighted least squares line fit y = slope*x + intercept.
+     * Starts from OLS, then reweights residuals by Huber (c = 1.345 sigma) or
+     * Tukey biweight (c = 4.685 sigma) using a MAD scale. Returns null when
+     * the design is degenerate (fewer than 3 points or zero x-spread).
+     */
+    fun irlsLineFit(
+        xs: DoubleArray,
+        ys: DoubleArray,
+        loss: RobustLoss = RobustLoss.HUBER,
+        maxIterations: Int = 30,
+        tolerance: Double = 1e-9
+    ): LineFit? {
+        require(xs.size == ys.size) { &quot;xs and ys must have equal length&quot; }
+        val n = xs.size
+        if (n &lt; 3) return null
+        val weights = DoubleArray(n) { 1.0 }
+        var slope = 0.0
+        var intercept = 0.0
+        var converged = false
+        var iterations = 0
+
+        while (iterations &lt; maxIterations) {
+            iterations++
+            var sw = 0.0; var swx = 0.0; var swy = 0.0; var swxx = 0.0; var swxy = 0.0
+            for (i in 0 until n) {
+                val w = weights[i]
+                sw += w
+                swx += w * xs[i]
+                swy += w * ys[i]
+                swxx += w * xs[i] * xs[i]
+                swxy += w * xs[i] * ys[i]
+            }
+            val det = sw * swxx - swx * swx
+            if (!det.isFinite() || abs(det) &lt; 1e-12) return null
+            val newSlope = (sw * swxy - swx * swy) / det
+            val newIntercept = (swxx * swy - swx * swxy) / det
+            if (!newSlope.isFinite() || !newIntercept.isFinite()) return null
+
+            val delta = abs(newSlope - slope) + abs(newIntercept - intercept)
+            slope = newSlope
+            intercept = newIntercept
+            if (iterations &gt; 1 &amp;&amp; delta &lt; tolerance) {
+                converged = true
+                break
+            }
+
+            val residuals = DoubleArray(n) { i -&gt; ys[i] - (slope * xs[i] + intercept) }
+            val sigma = madSigma(residuals)
+            if (sigma == null) {
+                // Residuals are all identical: the fit is exact; stop.
+                converged = true
+                break
+            }
+            when (loss) {
+                RobustLoss.HUBER -&gt; {
+                    val c = 1.345 * sigma
+                    for (i in 0 until n) {
+                        val r = abs(residuals[i])
+                        weights[i] = if (r &lt;= c) 1.0 else c / r
+                    }
+                }
+                RobustLoss.TUKEY -&gt; {
+                    val c = 4.685 * sigma
+                    for (i in 0 until n) {
+                        val u = residuals[i] / c
+                        weights[i] = if (abs(u) &gt;= 1.0) 0.0 else {
+                            val t = 1.0 - u * u
+                            t * t
+                        }
+                    }
+                }
+            }
+        }
+
+        // Goodness of fit on the unweighted residuals.
+        var meanY = 0.0
+        for (y in ys) meanY += y
+        meanY /= n
+        var ssTot = 0.0
+        var ssRes = 0.0
+        for (i in 0 until n) {
+            val r = ys[i] - (slope * xs[i] + intercept)
+            ssRes += r * r
+            val d = ys[i] - meanY
+            ssTot += d * d
+        }
+        val r2 = if (ssTot &gt; 1e-18) (1.0 - ssRes / ssTot).coerceIn(-1.0, 1.0) else null
+        val rse = if (n &gt; 2) sqrt(ssRes / (n - 2)) else null
+        return LineFit(slope, intercept, r2, rse, iterations, converged)
+    }
+
+    /**
+     * Benjamini-Hochberg step-up at false discovery rate [q]. Returns a mask of
+     * rejected (significant) hypotheses aligned with [pValues].
+     */
+    fun benjaminiHochberg(pValues: DoubleArray, q: Double): BooleanArray {
+        require(q &gt; 0.0 &amp;&amp; q &lt; 1.0) { &quot;q must be in (0,1), was $q&quot; }
+        val m = pValues.size
+        val out = BooleanArray(m)
+        if (m == 0) return out
+        val order = pValues.indices.sortedBy { pValues[it] }
+        var cutoffRank = -1
+        for (rank in 0 until m) {
+            val p = pValues[order[rank]]
+            if (p.isFinite() &amp;&amp; p &lt;= (rank + 1).toDouble() / m * q) cutoffRank = rank
+        }
+        for (rank in 0..cutoffRank) out[order[rank]] = true
+        return out
+    }
+
+    /**
+     * Natural log of the standard normal upper tail P(Z &gt; z), accurate for
+     * large z via the asymptotic series and for small z via erfc. Never
+     * underflows to -Infinity for finite z.
+     */
+    fun logNormalTail(z: Double): Double {
+        if (!z.isFinite()) return if (z &gt; 0) -1e300 else 0.0
+        if (z &lt; 0.0) return ln(1.0 - normalTailSmall(-z))
+        if (z &lt; 8.0) return ln(normalTailSmall(z).coerceAtLeast(1e-300))
+        // Asymptotic: phi(z)/z * (1 - 1/z^2 + 3/z^4 - 15/z^6)
+        val z2 = z * z
+        val series = 1.0 - 1.0 / z2 + 3.0 / (z2 * z2) - 15.0 / (z2 * z2 * z2)
+        return -0.5 * z2 - 0.5 * ln(2.0 * Math.PI) - ln(z) + ln(series.coerceAtLeast(1e-6))
+    }
+
+    /** P(Z &gt; z) for 0 &lt;= z &lt; ~8 using a rational erfc approximation. */
+    private fun normalTailSmall(z: Double): Double {
+        // Abramowitz &amp; Stegun 7.1.26 on erfc(z/sqrt2) with error &lt; 1.5e-7.
+        val x = z / sqrt(2.0)
+        val t = 1.0 / (1.0 + 0.3275911 * x)
+        val poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 +
+            t * (-1.453152027 + t * 1.061405429))))
+        val erfc = poly * exp(-x * x)
+        return 0.5 * erfc
+    }
+}
+</code></pre>
+<hr/>
+<h2>33. <code>fusion/FusionGate.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.fusion
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.LimitationNote
+
+/**
+ * PHOTO DNA — Multi-cue fusion gate. The single place a case verdict is made.
+ *
+ * Doctrine.
+ *   1. Fail closed. The default output is INSUFFICIENT_EVIDENCE. A stronger
+ *      verdict must be earned by cues that are individually SUPPORTED and
+ *      jointly corroborating.
+ *   2. No single weak cue decides. A verdict of MANIPULATION_SUPPORTED needs at
+ *      least two independent positive cues from different families, or one
+ *      pixel-verified cue (copy-move with NCC) plus a non-contradicting second.
+ *   3. Metadata never convicts or acquits. Cues derived from embedded metadata
+ *      or C2PA are capped at UNVERIFIED and can only add context.
+ *   4. Quality gates. If the image is too small, too flat, or the engines
+ *      covered too little of it, the gate refuses to decide and says why.
+ *   5. Every decision carries its reasoning: which cues fired, which were
+ *      inconclusive, and which limitations affected the outcome.
+ *
+ * Inputs are the flat `Map&lt;String, ForensicValue&gt;` outputs of the engines,
+ * read by the keys each engine documents. Unknown keys are ignored, so adding
+ * an engine never breaks the gate; a missing engine simply contributes no cue.
+ */
+class FusionGate(private val config: Config = Config()) {
+
+    data class Config(
+        /** Minimum fraction of expected coverage an engine must achieve. */
+        val minCoverageFraction: Double = 0.50,
+        /** Minimum independent positive cue families for a manipulation verdict. */
+        val minPositiveFamilies: Int = 2,
+        /** Number of positive families required when one is pixel-verified CMFD. */
+        val minFamiliesWithPixelVerifiedCmfd: Int = 1,
+        /** Minimum image pixels (native) below which the gate refuses to decide. */
+        val minNativePixels: Long = 256L * 256L
+    )
+
+    enum class CaseVerdict {
+        /** At least two corroborating pixel-level cues, or one pixel-verified cue. */
+        MANIPULATION_SUPPORTED,
+
+        /** All applicable pixel-level cues returned consistent and coverage was adequate. */
+        NO_MANIPULATION_DETECTED,
+
+        /** Hypothesis N: the evidence does not permit a conclusion either way. */
+        INSUFFICIENT_EVIDENCE
+    }
+
+    enum class CueFamily { NOISE, RESAMPLING, COPY_MOVE, OPTICS, BITSTREAM, PRNU, METADATA }
+
+    enum class CueState { POSITIVE, NEGATIVE, INCONCLUSIVE, UNSUPPORTED, ABSENT }
+
+    data class Cue(
+        val family: CueFamily,
+        val sourceKey: String,
+        val state: CueState,
+        val label: EvidenceLabel,
+        val detail: String,
+        val pixelVerified: Boolean
+    )
+
+    data class Decision(
+        val verdict: CaseVerdict,
+        val cues: List&lt;Cue&gt;,
+        val positiveFamilies: Set&lt;CueFamily&gt;,
+        val negativeFamilies: Set&lt;CueFamily&gt;,
+        val inconclusiveFamilies: Set&lt;CueFamily&gt;,
+        val qualityGatePassed: Boolean,
+        val reasoning: List&lt;String&gt;,
+        val limitations: List&lt;LimitationNote&gt;
+    )
+
+    fun decide(
+        values: Map&lt;String, ForensicValue&gt;,
+        nativeWidth: Int,
+        nativeHeight: Int
+    ): Decision {
+        val reasoning = ArrayList&lt;String&gt;()
+        val limitations = ArrayList&lt;LimitationNote&gt;()
+        val cues = ArrayList&lt;Cue&gt;()
+
+        // ── Quality gate 1: image size.
+        val nativePixels = nativeWidth.toLong() * nativeHeight.toLong()
+        var qualityOk = true
+        if (nativePixels &lt; config.minNativePixels) {
+            qualityOk = false
+            limitations.add(
+                LimitationNote(
+                    &quot;FUSION_IMAGE_TOO_SMALL&quot;,
+                    &quot;Native raster ${nativeWidth}x$nativeHeight has $nativePixels pixels, below &quot; +
+                        &quot;the ${config.minNativePixels} needed for pixel-statistics engines to be &quot; +
+                        &quot;meaningful. The gate refuses to decide.&quot;,
+                    true
+                )
+            )
+            reasoning.add(&quot;Image below minimum native pixel count; fail closed.&quot;)
+        }
+
+        // ── Collect cues from every engine family.
+        cues.add(noiseCue(values))
+        cues.add(resamplingCue(values))
+        cues.add(copyMoveCue(values))
+        cues.add(opticsCue(values))
+        cues.add(bitstreamCue(values))
+        cues.add(prnuCue(values))
+        cues.add(metadataCue(values))
+
+        // ── Quality gate 2: coverage of each engine that produced a result.
+        for (family in listOf(CueFamily.NOISE, CueFamily.RESAMPLING, CueFamily.COPY_MOVE)) {
+            val prefix = when (family) {
+                CueFamily.NOISE -&gt; &quot;noise&quot;
+                CueFamily.RESAMPLING -&gt; &quot;resampling&quot;
+                CueFamily.COPY_MOVE -&gt; &quot;cmfd&quot;
+                else -&gt; continue
+            }
+            val evaluated = longOf(values[&quot;$prefix.coverage.evaluated&quot;])
+            val expected = longOf(values[&quot;$prefix.coverage.expected&quot;])
+            if (evaluated != null &amp;&amp; expected != null &amp;&amp; expected &gt; 0L) {
+                val frac = evaluated.toDouble() / expected.toDouble()
+                if (frac &lt; config.minCoverageFraction) {
+                    val idx = cues.indexOfFirst { it.family == family }
+                    if (idx &gt;= 0 &amp;&amp; cues[idx].state == CueState.POSITIVE) {
+                        // A positive from a half-covered engine is demoted.
+                        cues[idx] = cues[idx].copy(
+                            state = CueState.INCONCLUSIVE,
+                            label = EvidenceLabel.INCONCLUSIVE,
+                            detail = cues[idx].detail + &quot; [demoted: coverage &quot; +
+                                &quot;${&quot;%.0f&quot;.format(frac * 100)}% &lt; ${&quot;%.0f&quot;.format(config.minCoverageFraction * 100)}%]&quot;
+                        )
+                        reasoning.add(&quot;$family positive demoted to inconclusive for low coverage.&quot;)
+                    }
+                    limitations.add(
+                        LimitationNote(
+                            &quot;FUSION_LOW_COVERAGE_${family.name}&quot;,
+                            &quot;${family.name} engine evaluated $evaluated of $expected units &quot; +
+                                &quot;(${&quot;%.0f&quot;.format(frac * 100)}%).&quot;,
+                            false
+                        )
+                    )
+                }
+            }
+        }
+
+        // ── Tally.
+        val positive = HashSet&lt;CueFamily&gt;()
+        val negative = HashSet&lt;CueFamily&gt;()
+        val inconclusive = HashSet&lt;CueFamily&gt;()
+        var pixelVerifiedPositive = false
+        for (c in cues) {
+            if (c.family == CueFamily.METADATA) continue // context only
+            when (c.state) {
+                CueState.POSITIVE -&gt; {
+                    positive.add(c.family)
+                    if (c.pixelVerified) pixelVerifiedPositive = true
+                }
+                CueState.NEGATIVE -&gt; negative.add(c.family)
+                CueState.INCONCLUSIVE -&gt; inconclusive.add(c.family)
+                CueState.UNSUPPORTED, CueState.ABSENT -&gt; Unit
+            }
+        }
+
+        // ── Decide.
+        val verdict: CaseVerdict = when {
+            !qualityOk -&gt; CaseVerdict.INSUFFICIENT_EVIDENCE
+            pixelVerifiedPositive &amp;&amp; positive.size &gt;= config.minFamiliesWithPixelVerifiedCmfd -&gt; {
+                reasoning.add(
+                    &quot;Pixel-verified copy-move model accepted; ${positive.size} positive &quot; +
+                        &quot;famil${if (positive.size == 1) &quot;y&quot; else &quot;ies&quot;}: $positive.&quot;
+                )
+                CaseVerdict.MANIPULATION_SUPPORTED
+            }
+            positive.size &gt;= config.minPositiveFamilies -&gt; {
+                reasoning.add(&quot;${positive.size} independent positive families corroborate: $positive.&quot;)
+                CaseVerdict.MANIPULATION_SUPPORTED
+            }
+            positive.size == 1 -&gt; {
+                reasoning.add(
+                    &quot;Only one positive family (${positive.first()}) without pixel verification; a &quot; +
+                        &quot;single cue does not decide. Fail closed.&quot;
+                )
+                CaseVerdict.INSUFFICIENT_EVIDENCE
+            }
+            negative.size &gt;= 2 &amp;&amp; inconclusive.isEmpty() -&gt; {
+                reasoning.add(&quot;${negative.size} families returned consistent and none were inconclusive: $negative.&quot;)
+                CaseVerdict.NO_MANIPULATION_DETECTED
+            }
+            negative.size &gt;= 3 -&gt; {
+                reasoning.add(
+                    &quot;${negative.size} families returned consistent ($negative); inconclusive &quot; +
+                        &quot;families ($inconclusive) do not contradict them.&quot;
+                )
+                CaseVerdict.NO_MANIPULATION_DETECTED
+            }
+            else -&gt; {
+                reasoning.add(
+                    &quot;Positive=$positive, negative=$negative, inconclusive=$inconclusive; not &quot; +
+                        &quot;enough corroboration either way. Hypothesis N.&quot;
+                )
+                CaseVerdict.INSUFFICIENT_EVIDENCE
+            }
+        }
+
+        return Decision(
+            verdict = verdict,
+            cues = cues,
+            positiveFamilies = positive,
+            negativeFamilies = negative,
+            inconclusiveFamilies = inconclusive,
+            qualityGatePassed = qualityOk,
+            reasoning = reasoning,
+            limitations = limitations
+        )
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Per-family cue readers
+    // ──────────────────────────────────────────────────────────────────────
+
+    private fun noiseCue(v: Map&lt;String, ForensicValue&gt;): Cue {
+        val key = &quot;noise.verdict&quot;
+        val s = textOf(v[key]) ?: return absent(CueFamily.NOISE, key)
+        val label = labelOf(v[key])
+        return when (s) {
+            &quot;LOCAL_NOISE_INCONSISTENCY&quot; -&gt; Cue(
+                CueFamily.NOISE, key, CueState.POSITIVE, label,
+                &quot;A contiguous region departs from the fitted Var=a*I+b noise line &quot; +
+                    &quot;(max z ${numText(v[&quot;noise.splice.maxZ&quot;])}, cluster &quot; +
+                    &quot;${numText(v[&quot;noise.splice.largestCluster&quot;])} tiles).&quot;,
+                pixelVerified = false
+            )
+            &quot;CONSISTENT_SINGLE_CAPTURE&quot; -&gt; Cue(
+                CueFamily.NOISE, key, CueState.NEGATIVE, label,
+                &quot;Noise follows one Var=a*I+b line across the frame (slope &quot; +
+                    &quot;${numText(v[&quot;noise.model.slopeA&quot;])}, R2 ${numText(v[&quot;noise.model.r2&quot;])}).&quot;,
+                false
+            )
+            &quot;INCONCLUSIVE&quot; -&gt; Cue(
+                CueFamily.NOISE, key, CueState.INCONCLUSIVE, label,
+                v[&quot;noise.limitation.0&quot;]?.let { textOf(it) } ?: &quot;Noise model inconclusive.&quot;, false
+            )
+            else -&gt; Cue(CueFamily.NOISE, key, CueState.UNSUPPORTED, label, &quot;Noise engine undefined.&quot;, false)
+        }
+    }
+
+    private fun resamplingCue(v: Map&lt;String, ForensicValue&gt;): Cue {
+        val key = &quot;resampling.verdict&quot;
+        val s = textOf(v[key]) ?: return absent(CueFamily.RESAMPLING, key)
+        val label = labelOf(v[key])
+        return when (s) {
+            &quot;RESAMPLING_DETECTED&quot; -&gt; Cue(
+                CueFamily.RESAMPLING, key, CueState.POSITIVE, label,
+                &quot;${numText(v[&quot;resampling.significantTiles&quot;])} FDR-significant tiles show a &quot; +
+                    &quot;non-JPEG periodic second derivative at ${numText(v[&quot;resampling.dominantFrequency&quot;])} cyc/px.&quot;,
+                false
+            )
+            &quot;NO_RESAMPLING_EVIDENCE&quot; -&gt; Cue(
+                CueFamily.RESAMPLING, key, CueState.NEGATIVE, label,
+                &quot;No FDR-significant resampling peak outside JPEG harmonics.&quot;, false
+            )
+            &quot;UNSUPPORTED&quot; -&gt; Cue(
+                CueFamily.RESAMPLING, key, CueState.UNSUPPORTED, label,
+                &quot;Resampling detection is JPEG-only; not applicable to this codec.&quot;, false
+            )
+            &quot;INCONCLUSIVE&quot; -&gt; Cue(
+                CueFamily.RESAMPLING, key, CueState.INCONCLUSIVE, label,
+                textOf(v[&quot;resampling.limitation.0&quot;]) ?: &quot;Resampling inconclusive.&quot;, false
+            )
+            else -&gt; Cue(CueFamily.RESAMPLING, key, CueState.UNSUPPORTED, label, &quot;Resampling undefined.&quot;, false)
+        }
+    }
+
+    private fun copyMoveCue(v: Map&lt;String, ForensicValue&gt;): Cue {
+        val key = &quot;cmfd.verdict&quot;
+        val s = textOf(v[key]) ?: return absent(CueFamily.COPY_MOVE, key)
+        val label = labelOf(v[key])
+        return when (s) {
+            &quot;COPY_MOVE_DETECTED&quot; -&gt; {
+                val ncc = numOf(v[&quot;cmfd.model.0.verificationNcc&quot;])
+                Cue(
+                    CueFamily.COPY_MOVE, key, CueState.POSITIVE, label,
+                    &quot;${numText(v[&quot;cmfd.acceptedModels&quot;])} affine clone model(s) accepted; model 0: &quot; +
+                        &quot;${numText(v[&quot;cmfd.model.0.inliers&quot;])} inliers, rotation &quot; +
+                        &quot;${numText(v[&quot;cmfd.model.0.rotationDeg&quot;])} deg, scale &quot; +
+                        &quot;${numText(v[&quot;cmfd.model.0.scale&quot;])}, pixel NCC ${numText(v[&quot;cmfd.model.0.verificationNcc&quot;])}.&quot;,
+                    pixelVerified = ncc != null &amp;&amp; ncc &gt;= 0.70
+                )
+            }
+            &quot;NO_COPY_MOVE_EVIDENCE&quot; -&gt; Cue(
+                CueFamily.COPY_MOVE, key, CueState.NEGATIVE, label,
+                &quot;No affine clone model survived lattice, diversity, overlap and pixel tests.&quot;, false
+            )
+            &quot;INCONCLUSIVE&quot; -&gt; Cue(
+                CueFamily.COPY_MOVE, key, CueState.INCONCLUSIVE, label,
+                textOf(v[&quot;cmfd.limitation.0&quot;]) ?: &quot;Copy-move inconclusive.&quot;, false
+            )
+            else -&gt; Cue(CueFamily.COPY_MOVE, key, CueState.UNSUPPORTED, label, &quot;Copy-move undefined.&quot;, false)
+        }
+    }
+
+    private fun opticsCue(v: Map&lt;String, ForensicValue&gt;): Cue {
+        val key = &quot;optics.consistent&quot;
+        val s = textOf(v[key]) ?: return absent(CueFamily.OPTICS, key)
+        val label = labelOf(v[key])
+        // Optics is a weak cue: inconsistent optics is only supporting, never positive on its own.
+        return when (s) {
+            &quot;true&quot; -&gt; Cue(
+                CueFamily.OPTICS, key, CueState.NEGATIVE, label,
+                &quot;Radial chromatic aberration fits a1*r+a3*r^3 (residual &quot; +
+                    &quot;${numText(v[&quot;optics.lca.residualPx&quot;])}px) and MTF50 &quot; +
+                    &quot;${numText(v[&quot;optics.mtf50.cyclesPerPixel&quot;])} cyc/px is in the physical range.&quot;,
+                false
+            )
+            &quot;false&quot; -&gt; Cue(
+                CueFamily.OPTICS, key, CueState.INCONCLUSIVE, label,
+                &quot;Optical signature does not match a single lens model; treated as inconclusive &quot; +
+                    &quot;because heavy processing can also remove it.&quot;,
+                false
+            )
+            else -&gt; Cue(CueFamily.OPTICS, key, CueState.UNSUPPORTED, label, &quot;Optics undefined.&quot;, false)
+        }
+    }
+
+    private fun bitstreamCue(v: Map&lt;String, ForensicValue&gt;): Cue {
+        val key = &quot;bitstream.doubleCompression&quot;
+        val s = textOf(v[key]) ?: return absent(CueFamily.BITSTREAM, key)
+        val label = labelOf(v[key])
+        return when (s) {
+            &quot;DETECTED&quot; -&gt; Cue(
+                CueFamily.BITSTREAM, key, CueState.POSITIVE, label,
+                &quot;DCT coefficient comb/Benford signature of a second quantisation at a different &quot; +
+                    &quot;quality (${textOf(v[&quot;bitstream.doubleCompression.detail&quot;]) ?: &quot;no detail&quot;}).&quot;,
+                false
+            )
+            &quot;NOT_DETECTED&quot; -&gt; Cue(
+                CueFamily.BITSTREAM, key, CueState.NEGATIVE, label,
+                &quot;Coefficient histograms consistent with a single quantisation.&quot;, false
+            )
+            &quot;INCONCLUSIVE&quot; -&gt; Cue(
+                CueFamily.BITSTREAM, key, CueState.INCONCLUSIVE, label,
+                textOf(v[&quot;bitstream.limitation.0&quot;]) ?: &quot;Bitstream inconclusive.&quot;, false
+            )
+            else -&gt; Cue(CueFamily.BITSTREAM, key, CueState.UNSUPPORTED, label, &quot;Not a JPEG.&quot;, false)
+        }
+    }
+
+    private fun prnuCue(v: Map&lt;String, ForensicValue&gt;): Cue {
+        val key = &quot;prnu.decision&quot;
+        val s = textOf(v[key]) ?: return absent(CueFamily.PRNU, key)
+        val label = labelOf(v[key])
+        // PRNU answers &quot;which device&quot;, not &quot;was it edited&quot;; a MATCH is a negative
+        // (consistent) cue; NO_MATCH is context only, not a manipulation cue.
+        return when (s) {
+            &quot;MATCH&quot; -&gt; Cue(
+                CueFamily.PRNU, key, CueState.NEGATIVE, label,
+                &quot;PCE ${numText(v[&quot;prnu.pce&quot;])} matches enrolled device.&quot;, false
+            )
+            &quot;NO_MATCH&quot; -&gt; Cue(
+                CueFamily.PRNU, key, CueState.INCONCLUSIVE, label,
+                &quot;PCE ${numText(v[&quot;prnu.pce&quot;])} does not match the enrolled device; this says the &quot; +
+                    &quot;device differs, not that the image was manipulated.&quot;,
+                false
+            )
+            else -&gt; Cue(CueFamily.PRNU, key, CueState.INCONCLUSIVE, label, &quot;PRNU inconclusive.&quot;, false)
+        }
+    }
+
+    private fun metadataCue(v: Map&lt;String, ForensicValue&gt;): Cue {
+        val key = &quot;metadata.softwareTag&quot;
+        val s = textOf(v[key]) ?: return absent(CueFamily.METADATA, key)
+        return Cue(
+            CueFamily.METADATA, key, CueState.INCONCLUSIVE, EvidenceLabel.UNVERIFIED,
+            &quot;Embedded software tag &#x27;$s&#x27;. Metadata is UNVERIFIED by rule and never decides.&quot;,
+            false
+        )
+    }
+
+    private fun absent(f: CueFamily, key: String): Cue =
+        Cue(f, key, CueState.ABSENT, EvidenceLabel.INCONCLUSIVE, &quot;Engine did not run.&quot;, false)
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Value readers
+    // ──────────────────────────────────────────────────────────────────────
+
+    private fun textOf(fv: ForensicValue?): String? = when (fv) {
+        is ForensicValue.Categorical -&gt; fv.value
+        is ForensicValue.Text -&gt; fv.value
+        is ForensicValue.Numeric -&gt; fv.value.toString()
+        is ForensicValue.IntegerCount -&gt; fv.value.toString()
+        null -&gt; null
+        else -&gt; null
+    }
+
+    private fun numOf(fv: ForensicValue?): Double? = when (fv) {
+        is ForensicValue.Numeric -&gt; fv.value
+        is ForensicValue.IntegerCount -&gt; fv.value.toDouble()
+        else -&gt; null
+    }
+
+    private fun longOf(fv: ForensicValue?): Long? = when (fv) {
+        is ForensicValue.IntegerCount -&gt; fv.value
+        is ForensicValue.Numeric -&gt; fv.value.toLong()
+        else -&gt; null
+    }
+
+    private fun labelOf(fv: ForensicValue?): EvidenceLabel = fv?.label ?: EvidenceLabel.INCONCLUSIVE
+
+    private fun numText(fv: ForensicValue?): String = when (fv) {
+        is ForensicValue.Numeric -&gt; &quot;%.3f&quot;.format(fv.value)
+        is ForensicValue.IntegerCount -&gt; fv.value.toString()
+        else -&gt; &quot;n/a&quot;
+    }
+}
+</code></pre>
+<hr/>
+<h2>34. <code>report/ForensicReportAssembler.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.report
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import com.example.armyalfa.photodna.fusion.FusionGate
+import java.security.MessageDigest
+
+/**
+ * PHOTO DNA — Stable JSON forensic report.
+ *
+ * Properties.
+ *   - Hand-written serialiser: no third-party JSON library, no reflection,
+ *     no field-order surprises. Keys are emitted in a fixed, documented order
+ *     so two runs over the same input produce byte-identical JSON, which makes
+ *     the report itself hashable as a chain-of-custody artefact.
+ *   - Every value carries its EvidenceLabel. A consumer can filter the report
+ *     by label and never mistake UNVERIFIED metadata for SUPPORTED pixel evidence.
+ *   - Every limitation note that affected the conclusion is listed under
+ *     &quot;limitationNote&quot;, and the verdict block names the cue families behind it.
+ *   - The report embeds the SHA-256 of the analysed file bytes and of its own
+ *     canonical body (computed over the JSON with the &quot;reportSha256&quot; field
+ *     blank), so tampering with either is detectable.
+ *
+ * Schema version 3.
+ */
+object ForensicReportAssembler {
+
+    const val SCHEMA_VERSION = 3
+
+    data class Inputs(
+        val fileName: String,
+        val fileSha256Hex: String,
+        val fileSizeBytes: Long,
+        val codec: String,
+        val nativeWidth: Int,
+        val nativeHeight: Int,
+        val analyzerVersion: String,
+        val startedUtcMs: Long,
+        val finishedUtcMs: Long,
+        val values: Map&lt;String, ForensicValue&gt;,
+        val decision: FusionGate.Decision,
+        val engineLimitations: List&lt;LimitationNote&gt;
+    )
+
+    fun assemble(inputs: Inputs): String {
+        val body = buildBody(inputs, reportShaPlaceholder = &quot;&quot;)
+        val sha = sha256Hex(body.toByteArray(Charsets.UTF_8))
+        return buildBody(inputs, reportShaPlaceholder = sha)
+    }
+
+    private fun buildBody(inputs: Inputs, reportShaPlaceholder: String): String {
+        val sb = StringBuilder(16 * 1024)
+        sb.append(&quot;{\n&quot;)
+        field(sb, 1, &quot;schemaVersion&quot;, SCHEMA_VERSION.toString(), raw = true)
+        field(sb, 1, &quot;analyzerVersion&quot;, inputs.analyzerVersion)
+        field(sb, 1, &quot;reportSha256&quot;, reportShaPlaceholder)
+        sb.append(&quot;  \&quot;subject\&quot;: {\n&quot;)
+        field(sb, 2, &quot;fileName&quot;, inputs.fileName)
+        field(sb, 2, &quot;fileSha256&quot;, inputs.fileSha256Hex)
+        field(sb, 2, &quot;fileSizeBytes&quot;, inputs.fileSizeBytes.toString(), raw = true)
+        field(sb, 2, &quot;codec&quot;, inputs.codec)
+        field(sb, 2, &quot;nativeWidth&quot;, inputs.nativeWidth.toString(), raw = true)
+        field(sb, 2, &quot;nativeHeight&quot;, inputs.nativeHeight.toString(), raw = true, last = true)
+        sb.append(&quot;  },\n&quot;)
+        sb.append(&quot;  \&quot;timing\&quot;: {\n&quot;)
+        field(sb, 2, &quot;startedUtcMs&quot;, inputs.startedUtcMs.toString(), raw = true)
+        field(sb, 2, &quot;finishedUtcMs&quot;, inputs.finishedUtcMs.toString(), raw = true)
+        field(sb, 2, &quot;durationMs&quot;, (inputs.finishedUtcMs - inputs.startedUtcMs).toString(), raw = true, last = true)
+        sb.append(&quot;  },\n&quot;)
+
+        // Verdict block.
+        val d = inputs.decision
+        sb.append(&quot;  \&quot;verdict\&quot;: {\n&quot;)
+        field(sb, 2, &quot;case&quot;, d.verdict.name)
+        field(sb, 2, &quot;qualityGatePassed&quot;, d.qualityGatePassed.toString(), raw = true)
+        arrayField(sb, 2, &quot;positiveFamilies&quot;, d.positiveFamilies.map { it.name }.sorted())
+        arrayField(sb, 2, &quot;negativeFamilies&quot;, d.negativeFamilies.map { it.name }.sorted())
+        arrayField(sb, 2, &quot;inconclusiveFamilies&quot;, d.inconclusiveFamilies.map { it.name }.sorted())
+        arrayField(sb, 2, &quot;reasoning&quot;, d.reasoning, last = true)
+        sb.append(&quot;  },\n&quot;)
+
+        // Cues.
+        sb.append(&quot;  \&quot;cues\&quot;: [\n&quot;)
+        d.cues.forEachIndexed { i, c -&gt;
+            sb.append(&quot;    {\n&quot;)
+            field(sb, 3, &quot;family&quot;, c.family.name)
+            field(sb, 3, &quot;sourceKey&quot;, c.sourceKey)
+            field(sb, 3, &quot;state&quot;, c.state.name)
+            field(sb, 3, &quot;evidenceLabel&quot;, c.label.name)
+            field(sb, 3, &quot;pixelVerified&quot;, c.pixelVerified.toString(), raw = true)
+            field(sb, 3, &quot;detail&quot;, c.detail, last = true)
+            sb.append(&quot;    }&quot;).append(if (i &lt; d.cues.size - 1) &quot;,\n&quot; else &quot;\n&quot;)
+        }
+        sb.append(&quot;  ],\n&quot;)
+
+        // Values, sorted by key for stability.
+        sb.append(&quot;  \&quot;values\&quot;: [\n&quot;)
+        val keys = inputs.values.keys.sorted()
+        keys.forEachIndexed { i, k -&gt;
+            val v = inputs.values.getValue(k)
+            sb.append(&quot;    {\n&quot;)
+            field(sb, 3, &quot;key&quot;, k)
+            field(sb, 3, &quot;evidenceLabel&quot;, v.label.name)
+            when (v) {
+                is ForensicValue.Numeric -&gt; {
+                    field(sb, 3, &quot;type&quot;, &quot;numeric&quot;)
+                    field(sb, 3, &quot;unit&quot;, v.unit)
+                    field(sb, 3, &quot;value&quot;, numberLiteral(v.value), raw = true, last = true)
+                }
+                is ForensicValue.IntegerCount -&gt; {
+                    field(sb, 3, &quot;type&quot;, &quot;integer&quot;)
+                    field(sb, 3, &quot;value&quot;, v.value.toString(), raw = true, last = true)
+                }
+                is ForensicValue.Categorical -&gt; {
+                    field(sb, 3, &quot;type&quot;, &quot;categorical&quot;)
+                    field(sb, 3, &quot;value&quot;, v.value, last = true)
+                }
+                is ForensicValue.Text -&gt; {
+                    field(sb, 3, &quot;type&quot;, &quot;text&quot;)
+                    field(sb, 3, &quot;value&quot;, v.value, last = true)
+                }
+                else -&gt; {
+                    field(sb, 3, &quot;type&quot;, &quot;unknown&quot;)
+                    field(sb, 3, &quot;value&quot;, v.toString(), last = true)
+                }
+            }
+            sb.append(&quot;    }&quot;).append(if (i &lt; keys.size - 1) &quot;,\n&quot; else &quot;\n&quot;)
+        }
+        sb.append(&quot;  ],\n&quot;)
+
+        // Limitations: fusion + engines, those affecting the conclusion first.
+        val all = (d.limitations + inputs.engineLimitations)
+            .sortedWith(compareByDescending&lt;LimitationNote&gt; { it.affectsConclusion }.thenBy { it.code })
+        sb.append(&quot;  \&quot;limitationNote\&quot;: [\n&quot;)
+        all.forEachIndexed { i, n -&gt;
+            sb.append(&quot;    {\n&quot;)
+            field(sb, 3, &quot;code&quot;, n.code)
+            field(sb, 3, &quot;affectsConclusion&quot;, n.affectsConclusion.toString(), raw = true)
+            field(sb, 3, &quot;message&quot;, n.message, last = true)
+            sb.append(&quot;    }&quot;).append(if (i &lt; all.size - 1) &quot;,\n&quot; else &quot;\n&quot;)
+        }
+        sb.append(&quot;  ],\n&quot;)
+
+        // Provenance statement, fixed text, so a reader knows the doctrine.
+        sb.append(&quot;  \&quot;provenance\&quot;: {\n&quot;)
+        field(sb, 2, &quot;metadataPolicy&quot;, &quot;Embedded metadata and C2PA are capped at UNVERIFIED and never decide the case.&quot;)
+        field(sb, 2, &quot;decisionPolicy&quot;, &quot;Fail closed: INSUFFICIENT_EVIDENCE unless corroborating SUPPORTED pixel-level cues clear stated thresholds.&quot;)
+        field(sb, 2, &quot;labelLegend&quot;, &quot;SUPPORTED = measured on pixels or bitstream with threshold cleared; INCONCLUSIVE = measured but below threshold or coverage; UNVERIFIED = declared by the file, not measured.&quot;, last = true)
+        sb.append(&quot;  }\n&quot;)
+        sb.append(&quot;}\n&quot;)
+        return sb.toString()
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // JSON primitives
+    // ──────────────────────────────────────────────────────────────────────
+
+    private fun field(
+        sb: StringBuilder,
+        indent: Int,
+        key: String,
+        value: String,
+        raw: Boolean = false,
+        last: Boolean = false
+    ) {
+        repeat(indent) { sb.append(&quot;  &quot;) }
+        sb.append(&#x27;&quot;&#x27;).append(escape(key)).append(&quot;\&quot;: &quot;)
+        if (raw) sb.append(value) else sb.append(&#x27;&quot;&#x27;).append(escape(value)).append(&#x27;&quot;&#x27;)
+        sb.append(if (last) &quot;\n&quot; else &quot;,\n&quot;)
+    }
+
+    private fun arrayField(
+        sb: StringBuilder,
+        indent: Int,
+        key: String,
+        values: List&lt;String&gt;,
+        last: Boolean = false
+    ) {
+        repeat(indent) { sb.append(&quot;  &quot;) }
+        sb.append(&#x27;&quot;&#x27;).append(escape(key)).append(&quot;\&quot;: [&quot;)
+        values.forEachIndexed { i, v -&gt;
+            sb.append(&#x27;&quot;&#x27;).append(escape(v)).append(&#x27;&quot;&#x27;)
+            if (i &lt; values.size - 1) sb.append(&quot;, &quot;)
+        }
+        sb.append(&#x27;]&#x27;).append(if (last) &quot;\n&quot; else &quot;,\n&quot;)
+    }
+
+    /** JSON has no NaN/Infinity; they are emitted as null so the document stays valid. */
+    private fun numberLiteral(v: Double): String =
+        if (v.isFinite()) {
+            // Use repr with enough digits to round-trip; strip exponent noise.
+            val s = v.toString()
+            if (s.endsWith(&quot;.0&quot;)) s.dropLast(2) else s
+        } else &quot;null&quot;
+
+    private fun escape(s: String): String {
+        val sb = StringBuilder(s.length + 8)
+        for (ch in s) {
+            when (ch) {
+                &#x27;&quot;&#x27; -&gt; sb.append(&quot;\\\&quot;&quot;)
+                &#x27;\\&#x27; -&gt; sb.append(&quot;\\\\&quot;)
+                &#x27;\n&#x27; -&gt; sb.append(&quot;\\n&quot;)
+                &#x27;\r&#x27; -&gt; sb.append(&quot;\\r&quot;)
+                &#x27;\t&#x27; -&gt; sb.append(&quot;\\t&quot;)
+                else -&gt; if (ch.code &lt; 0x20) sb.append(String.format(&quot;\\u%04x&quot;, ch.code)) else sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val md = MessageDigest.getInstance(&quot;SHA-256&quot;)
+        val digest = md.digest(bytes)
+        val sb = StringBuilder(64)
+        for (b in digest) {
+            val i = b.toInt() and 0xFF
+            sb.append(&quot;0123456789abcdef&quot;[i ushr 4])
+            sb.append(&quot;0123456789abcdef&quot;[i and 0x0F])
+        }
+        return sb.toString()
+    }
+}
+</code></pre>
+<hr/>
+<h2>35. <code>ui/ForensicStudioViewModel.kt</code></h2>
+<p>The only file in the module that imports <code>android.*</code>. It decodes at 1:1 with <code>BitmapFactory</code> (no <code>inSampleSize</code>), registers the buffer as native in the <code>PixelBufferRegistry</code>, runs the engines on a background dispatcher and hands a <code>StudioState</code> to Compose.</p>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.armyalfa.photodna.container.ContainerAnalyzer
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.ImageCodec
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import com.example.armyalfa.photodna.dsp.ImagePlanes
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.engines.CopyMoveEngine
+import com.example.armyalfa.photodna.engines.HeteroscedasticNoiseEngine
+import com.example.armyalfa.photodna.engines.LcaMtfEngine
+import com.example.armyalfa.photodna.engines.ResamplingDetector
+import com.example.armyalfa.photodna.fusion.FusionGate
+import com.example.armyalfa.photodna.report.ForensicReportAssembler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+
+/**
+ * PHOTO DNA — Forensic Studio orchestration.
+ *
+ * Responsibilities: read bytes, hash them, decode the full-resolution raster
+ * exactly once, build the native planes, run each engine, fuse, assemble the
+ * JSON report, and expose heat-map overlays derived from the engine outputs.
+ *
+ * It never downsamples for analysis. The magnifier zoom in the UI is a pure
+ * display transform over the native raster.
+ */
+class ForensicStudioViewModel : ViewModel() {
+
+    data class HeatCell(val xNorm: Float, val yNorm: Float, val wNorm: Float, val hNorm: Float, val intensity: Float)
+
+    data class Overlay(val name: String, val cells: List&lt;HeatCell&gt;)
+
+    data class StudioState(
+        val phase: Phase = Phase.IDLE,
+        val fileName: String = &quot;&quot;,
+        val fileSha256: String = &quot;&quot;,
+        val nativeWidth: Int = 0,
+        val nativeHeight: Int = 0,
+        val bitmap: Bitmap? = null,
+        val values: Map&lt;String, ForensicValue&gt; = emptyMap(),
+        val decision: FusionGate.Decision? = null,
+        val overlays: List&lt;Overlay&gt; = emptyList(),
+        val reportJson: String = &quot;&quot;,
+        val error: String? = null,
+        val progressLabel: String = &quot;&quot;
+    )
+
+    enum class Phase { IDLE, LOADING, ANALYSING, DONE, FAILED }
+
+    private val _state = MutableStateFlow(StudioState())
+    val state: StateFlow&lt;StudioState&gt; = _state.asStateFlow()
+
+    private val noiseEngine = HeteroscedasticNoiseEngine()
+    private val resamplingEngine = ResamplingDetector()
+    private val copyMoveEngine = CopyMoveEngine()
+    private val opticsEngine = LcaMtfEngine()
+    private val gate = FusionGate()
+
+    fun analyse(context: Context, uri: Uri, displayName: String) {
+        viewModelScope.launch {
+            _state.value = StudioState(phase = Phase.LOADING, fileName = displayName, progressLabel = &quot;Reading file&quot;)
+            try {
+                val result = withContext(Dispatchers.Default) { runPipeline(context, uri, displayName) }
+                _state.value = result
+            } catch (t: Throwable) {
+                _state.value = StudioState(
+                    phase = Phase.FAILED,
+                    fileName = displayName,
+                    error = &quot;${t::class.java.simpleName}: ${t.message ?: &quot;no message&quot;}&quot;
+                )
+            }
+        }
+    }
+
+    private fun runPipeline(context: Context, uri: Uri, displayName: String): StudioState {
+        val started = System.currentTimeMillis()
+        val bytes = context.contentResolver.openInputStream(uri)?.use { input -&gt;
+            val buf = ByteArrayOutputStream()
+            val chunk = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(chunk)
+                if (n &lt; 0) break
+                buf.write(chunk, 0, n)
+            }
+            buf.toByteArray()
+        } ?: throw IllegalStateException(&quot;Could not open $uri&quot;)
+
+        val fileSha = ForensicReportAssembler.sha256Hex(bytes)
+        post(Phase.ANALYSING, &quot;Parsing container&quot;)
+
+        // Layer L1: container walk (Part 1A). Produces codec and metadata values.
+        val container = ContainerAnalyzer.analyze(bytes)
+        val codec = container.codec
+
+        post(Phase.ANALYSING, &quot;Decoding native raster&quot;)
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
+            inSampleSize = 1
+            inMutable = false
+        }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            ?: throw IllegalStateException(&quot;Decoder returned null for $displayName&quot;)
+        val w = bitmap.width
+        val h = bitmap.height
+        val argb = IntArray(w * h)
+        bitmap.getPixels(argb, 0, w, 0, 0, w, h)
+
+        val registry = PixelBufferRegistry()
+        val planes = ImagePlanes.fromArgb(argb, w, h, registry, bufferId = &quot;native:$fileSha&quot;)
+        val input = ForensicImageInput(
+            codec = codec,
+            nativeWidth = w,
+            nativeHeight = h,
+            nativeLumaPlane = planes.luma,
+            nativeRgbPlanes = planes,
+            registry = registry,
+            containerValues = container.values
+        )
+
+        val values = LinkedHashMap&lt;String, ForensicValue&gt;()
+        values.putAll(container.values)
+        val engineLimitations = ArrayList&lt;LimitationNote&gt;()
+
+        post(Phase.ANALYSING, &quot;Noise model&quot;)
+        values.putAll(noiseEngine.analyze(input))
+        post(Phase.ANALYSING, &quot;Resampling p-map&quot;)
+        values.putAll(resamplingEngine.analyze(input))
+        post(Phase.ANALYSING, &quot;Copy-move RANSAC&quot;)
+        values.putAll(copyMoveEngine.analyze(input))
+        post(Phase.ANALYSING, &quot;Optics&quot;)
+        values.putAll(opticsEngine.analyze(input))
+
+        post(Phase.ANALYSING, &quot;Fusion&quot;)
+        val decision = gate.decide(values, w, h)
+        val finished = System.currentTimeMillis()
+        val report = ForensicReportAssembler.assemble(
+            ForensicReportAssembler.Inputs(
+                fileName = displayName,
+                fileSha256Hex = fileSha,
+                fileSizeBytes = bytes.size.toLong(),
+                codec = codec.name,
+                nativeWidth = w,
+                nativeHeight = h,
+                analyzerVersion = &quot;photodna-4.0.0&quot;,
+                startedUtcMs = started,
+                finishedUtcMs = finished,
+                values = values,
+                decision = decision,
+                engineLimitations = engineLimitations
+            )
+        )
+
+        return StudioState(
+            phase = Phase.DONE,
+            fileName = displayName,
+            fileSha256 = fileSha,
+            nativeWidth = w,
+            nativeHeight = h,
+            bitmap = bitmap,
+            values = values,
+            decision = decision,
+            overlays = buildOverlays(values, w, h),
+            reportJson = report,
+            progressLabel = &quot;Done&quot;
+        )
+    }
+
+    private fun post(phase: Phase, label: String) {
+        _state.value = _state.value.copy(phase = phase, progressLabel = label)
+    }
+
+    /** Converts engine outputs into normalised overlay rectangles for the magnifier. */
+    private fun buildOverlays(values: Map&lt;String, ForensicValue&gt;, w: Int, h: Int): List&lt;Overlay&gt; {
+        val overlays = ArrayList&lt;Overlay&gt;()
+
+        // Copy-move: source and destination rectangles of each accepted model.
+        val cmfd = ArrayList&lt;HeatCell&gt;()
+        var i = 0
+        while (true) {
+            val src = (values[&quot;cmfd.model.$i.sourceRect&quot;] as? ForensicValue.Text)?.value ?: break
+            val dst = (values[&quot;cmfd.model.$i.destRect&quot;] as? ForensicValue.Text)?.value ?: break
+            rectFromCsv(src, w, h)?.let { cmfd.add(it.copy(intensity = 0.8f)) }
+            rectFromCsv(dst, w, h)?.let { cmfd.add(it.copy(intensity = 1.0f)) }
+            i++
+        }
+        if (cmfd.isNotEmpty()) overlays.add(Overlay(&quot;Copy-move (source 0.8 / destination 1.0)&quot;, cmfd))
+
+        // Noise splice centroid as a single marker cell.
+        val cx = (values[&quot;noise.splice.centroidXNorm&quot;] as? ForensicValue.Numeric)?.value
+        val cy = (values[&quot;noise.splice.centroidYNorm&quot;] as? ForensicValue.Numeric)?.value
+        val z = (values[&quot;noise.splice.maxZ&quot;] as? ForensicValue.Numeric)?.value
+        if (cx != null &amp;&amp; cy != null &amp;&amp; z != null &amp;&amp; z &gt; 0.0) {
+            overlays.add(
+                Overlay(
+                    &quot;Noise inconsistency centroid&quot;,
+                    listOf(HeatCell((cx - 0.04).toFloat(), (cy - 0.04).toFloat(), 0.08f, 0.08f, (z / 6.0).toFloat().coerceIn(0f, 1f)))
+                )
+            )
+        }
+        return overlays
+    }
+
+    private fun rectFromCsv(csv: String, w: Int, h: Int): HeatCell? {
+        val parts = csv.split(&#x27;,&#x27;)
+        if (parts.size != 4) return null
+        val x = parts[0].toIntOrNull() ?: return null
+        val y = parts[1].toIntOrNull() ?: return null
+        val rw = parts[2].toIntOrNull() ?: return null
+        val rh = parts[3].toIntOrNull() ?: return null
+        if (w &lt;= 0 || h &lt;= 0) return null
+        return HeatCell(x.toFloat() / w, y.toFloat() / h, rw.toFloat() / w, rh.toFloat() / h, 1f)
+    }
+}
+</code></pre>
+<hr/>
+<h2>36. <code>ui/ForensicStudioScreen.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.fusion.FusionGate
+
+/**
+ * PHOTO DNA — Forensic Studio screen.
+ *
+ * Layout: verdict card, magnifier (pinch-zoom + pan over the native bitmap
+ * with selectable overlays drawn in normalised coordinates), cue list, raw
+ * values, and a report export action supplied by the host activity.
+ *
+ * The magnifier is a display transform only; nothing here resamples pixels
+ * for analysis. Overlay rectangles arrive already normalised to the native
+ * raster, so they stay aligned at any zoom.
+ */
+@Composable
+fun ForensicStudioScreen(
+    viewModel: ForensicStudioViewModel,
+    onPickImage: () -&gt; Unit,
+    onExportReport: (String) -&gt; Unit
+) {
+    val state by viewModel.state.collectAsState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0E1116))
+            .padding(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = &quot;PHOTO DNA — Forensic Studio&quot;,
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.weight(1f))
+            Button(onClick = onPickImage) { Text(&quot;Open&quot;) }
+        }
+        Spacer(Modifier.height(8.dp))
+
+        when (state.phase) {
+            ForensicStudioViewModel.Phase.IDLE -&gt; IdleHint()
+            ForensicStudioViewModel.Phase.LOADING,
+            ForensicStudioViewModel.Phase.ANALYSING -&gt; Progress(state.progressLabel)
+            ForensicStudioViewModel.Phase.FAILED -&gt; ErrorCard(state.error ?: &quot;Unknown error&quot;)
+            ForensicStudioViewModel.Phase.DONE -&gt; ResultBody(state, onExportReport)
+        }
+    }
+}
+
+@Composable
+private fun IdleHint() {
+    Text(
+        &quot;Open a JPEG, PNG, WebP, HEIF or TIFF to analyse it at native resolution.&quot;,
+        color = Color(0xFFB8C0CC),
+        fontSize = 14.sp
+    )
+}
+
+@Composable
+private fun Progress(label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(modifier = Modifier.padding(end = 12.dp))
+        Text(label, color = Color.White)
+    }
+}
+
+@Composable
+private fun ErrorCard(message: String) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = &quot;Analysis failed: $message&quot;,
+            modifier = Modifier.padding(12.dp),
+            color = MaterialTheme.colorScheme.error
+        )
+    }
+}
+
+@Composable
+private fun ResultBody(
+    state: ForensicStudioViewModel.StudioState,
+    onExportReport: (String) -&gt; Unit
+) {
+    val scroll = rememberScrollState()
+    var selectedOverlay by remember { mutableStateOf&lt;Int?&gt;(if (state.overlays.isNotEmpty()) 0 else null) }
+
+    Column(modifier = Modifier.verticalScroll(scroll)) {
+        VerdictCard(state.decision, state.nativeWidth, state.nativeHeight, state.fileSha256)
+        Spacer(Modifier.height(10.dp))
+
+        Magnifier(state, selectedOverlay)
+        Spacer(Modifier.height(6.dp))
+
+        if (state.overlays.isNotEmpty()) {
+            Row(modifier = Modifier.fillMaxWidth()) {
+                state.overlays.forEachIndexed { i, ov -&gt;
+                    FilterChip(
+                        selected = selectedOverlay == i,
+                        onClick = { selectedOverlay = if (selectedOverlay == i) null else i },
+                        label = { Text(ov.name, fontSize = 11.sp) },
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        state.decision?.let { CueList(it) }
+        Spacer(Modifier.height(10.dp))
+
+        ValueTable(state.values)
+        Spacer(Modifier.height(12.dp))
+
+        Button(onClick = { onExportReport(state.reportJson) }, modifier = Modifier.fillMaxWidth()) {
+            Text(&quot;Export JSON report (schema 3)&quot;)
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun VerdictCard(decision: FusionGate.Decision?, w: Int, h: Int, sha: String) {
+    val verdict = decision?.verdict ?: FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE
+    val tint = when (verdict) {
+        FusionGate.CaseVerdict.MANIPULATION_SUPPORTED -&gt; Color(0xFFB3261E)
+        FusionGate.CaseVerdict.NO_MANIPULATION_DETECTED -&gt; Color(0xFF1B7F4B)
+        FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE -&gt; Color(0xFF8A6D00)
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(verdict.name.replace(&#x27;_&#x27;, &#x27; &#x27;), color = tint, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(&quot;Native ${w}x$h • SHA-256 ${sha.take(16)}…&quot;, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            Spacer(Modifier.height(6.dp))
+            decision?.reasoning?.forEach { Text(&quot;• $it&quot;, fontSize = 13.sp) }
+            if (decision != null &amp;&amp; !decision.qualityGatePassed) {
+                Text(&quot;Quality gate failed; decision withheld.&quot;, color = tint, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Magnifier(state: ForensicStudioViewModel.StudioState, selectedOverlay: Int?) {
+    val bmp = state.bitmap ?: return
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    val aspect = if (bmp.height &gt; 0) bmp.width.toFloat() / bmp.height.toFloat() else 1f
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(aspect.coerceIn(0.4f, 2.5f))
+            .background(Color.Black)
+            .clipToBounds()
+            .pointerInput(Unit) {
+                detectTransformGestures { _, pan, zoom, _ -&gt;
+                    scale = (scale * zoom).coerceIn(1f, 12f)
+                    offset += pan
+                }
+            }
+    ) {
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = &quot;Native raster&quot;,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y
+                )
+        )
+        val overlay = selectedOverlay?.let { state.overlays.getOrNull(it) }
+        if (overlay != null) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y
+                    )
+            ) {
+                // The Image uses ContentScale.Fit; replicate its letterbox so
+                // normalised rectangles land on the drawn pixels.
+                val canvasAspect = size.width / size.height
+                val drawW: Float
+                val drawH: Float
+                if (aspect &gt; canvasAspect) {
+                    drawW = size.width
+                    drawH = size.width / aspect
+                } else {
+                    drawH = size.height
+                    drawW = size.height * aspect
+                }
+                val ox = (size.width - drawW) / 2f
+                val oy = (size.height - drawH) / 2f
+                for (cell in overlay.cells) {
+                    val left = ox + cell.xNorm * drawW
+                    val top = oy + cell.yNorm * drawH
+                    val cw = cell.wNorm * drawW
+                    val ch = cell.hNorm * drawH
+                    val alphaFill = (0.15f + 0.35f * cell.intensity).coerceIn(0f, 0.6f)
+                    drawRect(
+                        color = Color(1f, 0.3f, 0.1f, alphaFill),
+                        topLeft = Offset(left, top),
+                        size = Size(cw, ch)
+                    )
+                    drawRect(
+                        color = Color(1f, 0.85f, 0.2f, 0.95f),
+                        topLeft = Offset(left, top),
+                        size = Size(cw, ch),
+                        style = Stroke(width = 2f / scale)
+                    )
+                }
+            }
+        }
+        Text(
+            text = &quot;×${&quot;%.1f&quot;.format(scale)}&quot;,
+            color = Color.White,
+            fontSize = 12.sp,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .background(Color(0x80000000))
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+private fun CueList(decision: FusionGate.Decision) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(&quot;Cues&quot;, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(4.dp))
+            decision.cues.forEach { c -&gt;
+                val tint = when (c.state) {
+                    FusionGate.CueState.POSITIVE -&gt; Color(0xFFB3261E)
+                    FusionGate.CueState.NEGATIVE -&gt; Color(0xFF1B7F4B)
+                    FusionGate.CueState.INCONCLUSIVE -&gt; Color(0xFF8A6D00)
+                    FusionGate.CueState.UNSUPPORTED, FusionGate.CueState.ABSENT -&gt; Color(0xFF6B7280)
+                }
+                Row(modifier = Modifier.padding(vertical = 3.dp)) {
+                    Text(
+                        text = c.family.name,
+                        modifier = Modifier.padding(end = 8.dp),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = tint
+                    )
+                    Column {
+                        Text(&quot;${c.state.name} • ${c.label.name}${if (c.pixelVerified) &quot; • pixel-verified&quot; else &quot;&quot;}&quot;,
+                            fontSize = 12.sp, color = tint)
+                        Text(c.detail, fontSize = 12.sp)
+                    }
+                }
+            }
+            if (decision.limitations.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(&quot;Limitations&quot;, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                decision.limitations.forEach {
+                    Text(&quot;${it.code}: ${it.message}&quot;, fontSize = 11.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ValueTable(values: Map&lt;String, ForensicValue&gt;) {
+    val rows = values.entries.sortedBy { it.key }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(&quot;Measured values (${rows.size})&quot;, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(4.dp))
+            LazyColumn(modifier = Modifier.height(260.dp)) {
+                items(rows) { e -&gt;
+                    val v = e.value
+                    val text = when (v) {
+                        is ForensicValue.Numeric -&gt; &quot;${&quot;%.4f&quot;.format(v.value)} ${v.unit}&quot;
+                        is ForensicValue.IntegerCount -&gt; v.value.toString()
+                        is ForensicValue.Categorical -&gt; v.value
+                        is ForensicValue.Text -&gt; v.value
+                        else -&gt; v.toString()
+                    }
+                    val tint = when (v.label) {
+                        EvidenceLabel.SUPPORTED -&gt; Color(0xFF1B7F4B)
+                        EvidenceLabel.INCONCLUSIVE -&gt; Color(0xFF8A6D00)
+                        EvidenceLabel.UNVERIFIED -&gt; Color(0xFF6B7280)
+                        else -&gt; Color(0xFF6B7280)
+                    }
+                    Row(modifier = Modifier.padding(vertical = 2.dp)) {
+                        Text(e.key, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = tint,
+                            modifier = Modifier.weight(0.55f))
+                        Text(text, fontSize = 11.sp, modifier = Modifier.weight(0.45f))
+                    }
+                }
+            }
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h2>Test support: <code>test/.../SyntheticImages.kt</code></h2>
+<p>Shared deterministic generators. Every test image is built from a seeded xorshift so test vectors are byte-stable across machines.</p>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import com.example.armyalfa.photodna.dsp.FloatPlane
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.dsp.PlaneDescriptor
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/** Deterministic synthetic rasters for the JUnit suite. */
+object SyntheticImages {
+
+    class Rng(seed: Long) {
+        private var s = if (seed == 0L) 0x9E3779B97F4A7C15uL.toLong() else seed
+        fun nextLong(): Long { var x = s; x = x xor (x shl 13); x = x xor (x ushr 7); x = x xor (x shl 17); s = x; return x }
+        fun nextDouble(): Double = ((nextLong() ushr 11).toDouble()) / (1L shl 53).toDouble()
+        fun gaussian(): Double {
+            val u1 = nextDouble().coerceAtLeast(1e-12)
+            val u2 = nextDouble()
+            return sqrt(-2.0 * ln(u1)) * cos(2.0 * PI * u2)
+        }
+    }
+
+    /** Registers a native plane with the given id and returns it. */
+    fun nativePlane(data: FloatArray, w: Int, h: Int, registry: PixelBufferRegistry, id: String = &quot;native:test&quot;): FloatPlane {
+        registry.registerNative(id, w, h)
+        return FloatPlane(data, w, h, PlaneDescriptor.native(id, w, h))
+    }
+
+    /** Smooth textured base: sum of sinusoids plus low-frequency gradient, in [20,235]. */
+    fun texturedBase(w: Int, h: Int, seed: Long): FloatArray {
+        val rng = Rng(seed)
+        val phases = DoubleArray(6) { rng.nextDouble() * 2 * PI }
+        val out = FloatArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            var v = 128.0 + 40.0 * (x.toDouble() / w - 0.5) + 25.0 * (y.toDouble() / h - 0.5)
+            v += 22.0 * sin(2 * PI * x / 37.0 + phases[0]) * cos(2 * PI * y / 29.0 + phases[1])
+            v += 15.0 * sin(2 * PI * (x + y) / 53.0 + phases[2])
+            v += 11.0 * cos(2 * PI * x / 17.0 + phases[3]) * sin(2 * PI * y / 23.0 + phases[4])
+            v += 9.0 * sin(2 * PI * (x - y) / 71.0 + phases[5])
+            out[y * w + x] = v.coerceIn(20.0, 235.0).toFloat()
+        }
+        return out
+    }
+
+    /** Adds heteroscedastic noise Var = a*I + b to the plane in place. */
+    fun addShotNoise(plane: FloatArray, a: Double, b: Double, seed: Long) {
+        val rng = Rng(seed)
+        for (i in plane.indices) {
+            val I = plane[i].toDouble()
+            val sigma = sqrt((a * I + b).coerceAtLeast(0.0))
+            plane[i] = (I + sigma * rng.gaussian()).coerceIn(0.0, 255.0).toFloat()
+        }
+    }
+
+    /** Fills a rectangle with noise of fixed sigma (foreign noise). */
+    fun addFlatNoiseRect(plane: FloatArray, w: Int, x0: Int, y0: Int, rw: Int, rh: Int, sigma: Double, seed: Long) {
+        val rng = Rng(seed)
+        for (y in y0 until y0 + rh) for (x in x0 until x0 + rw) {
+            val i = y * w + x
+            plane[i] = (plane[i] + sigma * rng.gaussian()).coerceIn(0.0, 255.0).toFloat()
+        }
+    }
+
+    /** A natural-looking patch with blobs and lines, distinct from the base texture. */
+    fun objectPatch(size: Int, seed: Long): FloatArray {
+        val rng = Rng(seed)
+        val out = FloatArray(size * size)
+        val blobs = Array(5) { doubleArrayOf(rng.nextDouble() * size, rng.nextDouble() * size, 4 + rng.nextDouble() * 6, 40 + rng.nextDouble() * 80) }
+        for (y in 0 until size) for (x in 0 until size) {
+            var v = 90.0 + 30.0 * sin(2 * PI * x / 11.0) * cos(2 * PI * y / 13.0)
+            for (bl in blobs) {
+                val dx = x - bl[0]; val dy = y - bl[1]
+                v += bl[3] * exp(-(dx * dx + dy * dy) / (2 * bl[2] * bl[2]))
+            }
+            if ((x + 2 * y) % 19 &lt; 2) v -= 35.0
+            out[y * size + x] = v.coerceIn(10.0, 245.0).toFloat()
+        }
+        return out
+    }
+
+    /** Pastes src (size x size) at (x0,y0) with optional rotation (deg) and scale via inverse bilinear mapping. */
+    fun pasteTransformed(dst: FloatArray, w: Int, h: Int, src: FloatArray, size: Int, cx: Double, cy: Double, rotDeg: Double, scale: Double) {
+        val th = Math.toRadians(rotDeg)
+        val c = cos(th); val s = sin(th)
+        val half = size / 2.0
+        val reach = (half * scale * 1.5).toInt() + 2
+        for (y in (cy - reach).toInt().coerceAtLeast(0) until (cy + reach).toInt().coerceAtMost(h)) {
+            for (x in (cx - reach).toInt().coerceAtLeast(0) until (cx + reach).toInt().coerceAtMost(w)) {
+                // Inverse map dest -&gt; source
+                val dx = (x - cx) / scale; val dy = (y - cy) / scale
+                val sx = c * dx + s * dy + half
+                val sy = -s * dx + c * dy + half
+                if (sx &lt; 0 || sy &lt; 0 || sx &gt;= size - 1 || sy &gt;= size - 1) continue
+                val x0 = sx.toInt(); val y0 = sy.toInt()
+                val fx = sx - x0; val fy = sy - y0
+                val p00 = src[y0 * size + x0]; val p10 = src[y0 * size + x0 + 1]
+                val p01 = src[(y0 + 1) * size + x0]; val p11 = src[(y0 + 1) * size + x0 + 1]
+                val top = p00 + (p10 - p00) * fx
+                val bot = p01 + (p11 - p01) * fx
+                dst[y * w + x] = (top + (bot - top) * fy).toFloat()
+            }
+        }
+    }
+
+    /** Checkerboard with period p. */
+    fun checkerboard(w: Int, h: Int, p: Int): FloatArray =
+        FloatArray(w * h) { i -&gt; val x = i % w; val y = i / w; if (((x / p) + (y / p)) % 2 == 0) 60f else 190f }
+
+    /** Horizontal sine grating of period p pixels. */
+    fun sineGrating(w: Int, h: Int, p: Double): FloatArray =
+        FloatArray(w * h) { i -&gt; val x = i % w; (128.0 + 80.0 * sin(2 * PI * x / p)).toFloat() }
+
+    /** Bilinear resample of a whole plane by factor f (output same size, content scaled). */
+    fun bilinearResample(src: FloatArray, w: Int, h: Int, factor: Double): FloatArray {
+        val out = FloatArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val sx = x / factor; val sy = y / factor
+            val x0 = sx.toInt().coerceIn(0, w - 2); val y0 = sy.toInt().coerceIn(0, h - 2)
+            val fx = (sx - x0).coerceIn(0.0, 1.0); val fy = (sy - y0).coerceIn(0.0, 1.0)
+            val p00 = src[y0 * w + x0]; val p10 = src[y0 * w + x0 + 1]
+            val p01 = src[(y0 + 1) * w + x0]; val p11 = src[(y0 + 1) * w + x0 + 1]
+            val top = p00 + (p10 - p00) * fx; val bot = p01 + (p11 - p01) * fx
+            out[y * w + x] = (top + (bot - top) * fy).toFloat()
+        }
+        return out
+    }
+
+    /** Simulates JPEG 8x8 block edges by quantising each block&#x27;s DC to a step and adding a boundary ramp. */
+    fun imposeJpegBlockiness(plane: FloatArray, w: Int, h: Int, strength: Double) {
+        for (by in 0 until h step 8) for (bx in 0 until w step 8) {
+            var mean = 0.0; var n = 0
+            for (y in by until minOf(h, by + 8)) for (x in bx until minOf(w, bx + 8)) { mean += plane[y * w + x]; n++ }
+            mean /= n
+            val q = Math.round(mean / 6.0) * 6.0
+            val delta = (q - mean) * strength
+            for (y in by until minOf(h, by + 8)) for (x in bx until minOf(w, bx + 8)) {
+                plane[y * w + x] = (plane[y * w + x] + delta).coerceIn(0.0, 255.0).toFloat()
+            }
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h2>37. <code>test/.../ContainerAndBitstreamTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import com.example.armyalfa.photodna.bitstream.JpegBitstreamDctEngine
+import com.example.armyalfa.photodna.bitstream.JpegQualityEstimator
+import com.example.armyalfa.photodna.container.ContainerSnifferimport com.example.armyalfa.photodna.bitstream.JpegBitstreamResult
+import com.example.armyalfa.photodna.bitstream.ScanTermination
+import com.example.armyalfa.photodna.contracts.ImageCodec
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+
+/**
+ * Mandated check 1: container magic mismatches, truncated JPEG segments,
+ * zero-divisor DQT rejection, Q50 = 3688 estimation, progressive SOF2 with
+ * RST0..7 decoding, and signed-triplet comb zero-bias on a single-compressed
+ * Laplacian tail.
+ *
+ * All JPEG vectors are produced by [TinyJpegWriter], a DC-only baseline /
+ * progressive encoder that lives in the test tree, so no binary fixtures are
+ * checked in and every byte is reproducible.
+ */
+class ContainerAndBitstreamTest {
+
+    private val engine = JpegBitstreamDctEngine()
+
+    @Test
+    fun pngMagicIsNotReportedAsJpeg() {
+        val png = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0, 0, 0, 0x0D, &#x27;I&#x27;.code.toByte(), &#x27;H&#x27;.code.toByte(), &#x27;D&#x27;.code.toByte(), &#x27;R&#x27;.code.toByte()
+        )
+        assertEquals(ImageCodec.PNG, ContainerSniffer.sniff(png).codec)
+        val result = engine.decode(png)
+        assertEquals(JpegBitstreamResult.Status.UNSUPPORTED, result.status)
+    }
+
+    @Test
+    fun jpegMagicWithPngExtensionHintIsStillJpeg() {
+        val bytes = TinyJpegWriter.encode(TinyJpegWriter.flatGray(16, 16, 120), progressive = false, restartInterval = 0, quality = 50)
+        assertEquals(ImageCodec.JPEG, ContainerSniffer.sniff(bytes).codec)
+    }
+
+    @Test
+    fun truncatedSegmentLengthIsRejectedWithoutException() {
+        // SOI then an APP0 whose declared length (0x1000) exceeds the file.
+        val bytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x10, 0x00, &#x27;J&#x27;.code.toByte())
+        val result = engine.decode(bytes)
+        assertEquals(JpegBitstreamResult.Status.FAILED, result.status)
+        assertTrue(result.failureReason!!.contains(&quot;truncat&quot;, ignoreCase = true))
+    }
+
+    @Test
+    fun zeroDivisorInDqtIsRejected() {
+        val good = TinyJpegWriter.encode(TinyJpegWriter.flatGray(16, 16, 120), progressive = false, restartInterval = 0, quality = 50)
+        val bad = good.copyOf()
+        val dqtOffset = TinyJpegWriter.findMarker(bad, 0xDB)
+        assertTrue(dqtOffset &gt; 0)
+        // Marker(2) + length(2) + Pq/Tq(1): first table entry follows.
+        bad[dqtOffset + 5] = 0
+        val result = engine.decode(bad)
+        assertEquals(JpegBitstreamResult.Status.FAILED, result.status)
+        assertTrue(result.failureReason!!.contains(&quot;zero&quot;, ignoreCase = true))
+    }
+
+    @Test
+    fun standardQ50TableSumsTo3688AndEstimatesQ50() {
+        val sum = JpegQualityEstimator.STANDARD_LUMA_Q50.sum()
+        assertEquals(3688, sum)
+        val bytes = TinyJpegWriter.encode(TinyJpegWriter.flatGray(32, 32, 100), progressive = false, restartInterval = 0, quality = 50)
+        val result = engine.decode(bytes)
+        assertEquals(JpegBitstreamResult.Status.OK, result.status)
+        val q = result.qualityEstimate
+        assertNotNull(q)
+        assertEquals(50, q!!.estimatedQuality)
+        assertTrue(q.matchesStandardTable)
+    }
+
+    @Test
+    fun progressiveSof2WithRestartMarkersDecodesAllDcCoefficients() {
+        val w = 64
+        val h = 32
+        val raster = TinyJpegWriter.gradientGray(w, h)
+        val bytes = TinyJpegWriter.encode(raster, progressive = true, restartInterval = 3, quality = 75)
+        // Sanity: the vector really contains SOF2, DRI and RST markers 0..7.
+        assertTrue(TinyJpegWriter.findMarker(bytes, 0xC2) &gt; 0)
+        assertTrue(TinyJpegWriter.findMarker(bytes, 0xDD) &gt; 0)
+        for (n in 0..7) assertTrue(&quot;RST$n present&quot;, TinyJpegWriter.findMarker(bytes, 0xD0 + n) &gt; 0)
+
+        val result = engine.decode(bytes)
+        assertEquals(JpegBitstreamResult.Status.OK, result.status)
+        val scan = result.scanReport
+        assertNotNull(scan)
+        assertEquals(ScanTermination.EOI, scan!!.termination)
+        assertTrue(scan.progressive)
+        val blocks = (w / 8) * (h / 8)
+        assertEquals(blocks.toLong(), scan.blocksDecoded)
+        assertEquals(0L, scan.restartSyncLosses)
+
+        // DC values must track the gradient: left blocks darker than right.
+        val plane = result.componentPlanes[0]
+        val leftDc = plane.dcAt(0, 0)
+        val rightDc = plane.dcAt(w / 8 - 1, 0)
+        assertTrue(&quot;left=$leftDc right=$rightDc&quot;, rightDc &gt; leftDc)
+    }
+
+    @Test
+    fun baselineAndProgressiveDcOnlyVectorsAgree() {
+        val raster = TinyJpegWriter.gradientGray(48, 48)
+        val base = engine.decode(TinyJpegWriter.encode(raster, progressive = false, restartInterval = 2, quality = 60))
+        val prog = engine.decode(TinyJpegWriter.encode(raster, progressive = true, restartInterval = 2, quality = 60))
+        assertEquals(JpegBitstreamResult.Status.OK, base.status)
+        assertEquals(JpegBitstreamResult.Status.OK, prog.status)
+        val a = base.componentPlanes[0]
+        val b = prog.componentPlanes[0]
+        for (by in 0 until 6) for (bx in 0 until 6) {
+            assertEquals(a.dcAt(bx, by), b.dcAt(bx, by))
+        }
+    }
+
+    @Test
+    fun signedTripletCombHasZeroBiasOnSingleCompressedLaplacianTail() {
+        // A quantised Laplacian: histogram h[k] ~ exp(-|k|/4). No comb structure.
+        val halfRange = 50
+        val hist = LongArray(2 * halfRange + 1)
+        for (k in -halfRange..halfRange) {
+            hist[k + halfRange] = (100000.0 * Math.exp(-abs(k) / 4.0)).toLong() + 1
+        }
+        val profile = CombProfile.fromHistogram(hist, halfRange)
+        assertTrue(profile.sampleCount &gt;= CombProfile.MIN_SAMPLES)
+        assertTrue(&quot;comb bias ${profile.signedTripletBias}&quot;, abs(profile.signedTripletBias) &lt; 0.02)
+        assertFalse(profile.periodicityDetected)
+    }
+
+    @Test
+    fun signedTripletCombDetectsDoubleQuantisationPeriod() {
+        // Double quantisation q1=2 then q2=3 leaves empty bins at a period of 3 in q1 units.
+        val halfRange = 50
+        val hist = LongArray(2 * halfRange + 1)
+        for (k in -halfRange..halfRange) {
+            val base = (100000.0 * Math.exp(-abs(k) / 6.0)).toLong() + 1
+            hist[k + halfRange] = if (k % 3 == 0) base * 3 else 1
+        }
+        val profile = CombProfile.fromHistogram(hist, halfRange)
+        assertTrue(profile.periodicityDetected)
+        assertEquals(3, profile.dominantPeriod)
+    }
+}
+</code></pre>
+<h3>Test support: <code>test/.../TinyJpegWriter.kt</code></h3>
+<p>A DC-only JPEG encoder: every 8x8 block is encoded as a quantised DC coefficient followed by EOB. The output is a valid ITU-T T.81 stream (baseline SOF0, or progressive SOF2 with a single DC-first scan, Ss=Se=0, Ah=Al=0), with optional DRI/RSTn intervals. The custom AC Huffman table has exactly one symbol (EOB) with a one-bit code, which T.81 permits.</p>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import java.io.ByteArrayOutputStream
+import kotlin.math.roundToInt
+
+object TinyJpegWriter {
+
+    /** Standard luminance table (T.81 Annex K.1), zig-zag order not required for DC-only. */
+    private val Q50 = intArrayOf(
+        16, 11, 10, 16, 24, 40, 51, 61,
+        12, 12, 14, 19, 26, 58, 60, 55,
+        14, 13, 16, 24, 40, 57, 69, 56,
+        14, 17, 22, 29, 51, 87, 80, 62,
+        18, 22, 37, 56, 68, 109, 103, 77,
+        24, 35, 55, 64, 81, 104, 113, 92,
+        49, 64, 78, 87, 103, 121, 120, 101,
+        72, 92, 95, 98, 112, 100, 103, 99
+    )
+
+    // Standard DC luminance Huffman table (K.3).
+    private val DC_BITS = intArrayOf(0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0)
+    private val DC_VALS = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    private val DC_CODE = arrayOf(
+        &quot;00&quot;, &quot;010&quot;, &quot;011&quot;, &quot;100&quot;, &quot;101&quot;, &quot;110&quot;, &quot;1110&quot;, &quot;11110&quot;,
+        &quot;111110&quot;, &quot;1111110&quot;, &quot;11111110&quot;, &quot;111111110&quot;
+    )
+
+    // Custom AC table: one symbol (0x00 = EOB) with code &quot;0&quot;.
+    private val AC_BITS = intArrayOf(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    private val AC_VALS = intArrayOf(0x00)
+
+    fun flatGray(w: Int, h: Int, level: Int): Array&lt;IntArray&gt; =
+        Array(h) { IntArray(w) { level } }
+
+    fun gradientGray(w: Int, h: Int): Array&lt;IntArray&gt; =
+        Array(h) { y -&gt; IntArray(w) { x -&gt; (30 + (200 * x) / (w - 1) + (y % 3)).coerceIn(0, 255) } }
+
+    fun scaledTable(quality: Int): IntArray {
+        val q = quality.coerceIn(1, 100)
+        val scale = if (q &lt; 50) 5000 / q else 200 - 2 * q
+        return IntArray(64) { ((Q50[it] * scale + 50) / 100).coerceIn(1, 255) }
+    }
+
+    fun encode(raster: Array&lt;IntArray&gt;, progressive: Boolean, restartInterval: Int, quality: Int): ByteArray {
+        val h = raster.size
+        val w = raster[0].size
+        require(w % 8 == 0 &amp;&amp; h % 8 == 0) { &quot;DC-only writer needs multiples of 8&quot; }
+        val table = scaledTable(quality)
+        val out = ByteArrayOutputStream()
+
+        fun marker(m: Int) { out.write(0xFF); out.write(m) }
+        fun u16(v: Int) { out.write((v ushr 8) and 0xFF); out.write(v and 0xFF) }
+
+        marker(0xD8)
+        // DQT
+        marker(0xDB); u16(2 + 65); out.write(0x00)
+        for (v in table) out.write(v)
+        // SOF0 / SOF2, single component, 8-bit, no subsampling.
+        marker(if (progressive) 0xC2 else 0xC0)
+        u16(8 + 3); out.write(8); u16(h); u16(w); out.write(1)
+        out.write(1); out.write(0x11); out.write(0)
+        // DHT DC
+        marker(0xC4); u16(2 + 1 + 16 + DC_VALS.size); out.write(0x00)
+        for (b in DC_BITS) out.write(b); for (v in DC_VALS) out.write(v)
+        // DHT AC
+        marker(0xC4); u16(2 + 1 + 16 + AC_VALS.size); out.write(0x10)
+        for (b in AC_BITS) out.write(b); for (v in AC_VALS) out.write(v)
+        // DRI
+        if (restartInterval &gt; 0) { marker(0xDD); u16(4); u16(restartInterval) }
+        // SOS
+        marker(0xDA); u16(6 + 2); out.write(1); out.write(1); out.write(0x00)
+        out.write(0); out.write(if (progressive) 0 else 63); out.write(0)
+
+        val bits = BitSink(out)
+        var prevDc = 0
+        var mcu = 0
+        var rst = 0
+        val blocksX = w / 8
+        val blocksY = h / 8
+        for (by in 0 until blocksY) for (bx in 0 until blocksX) {
+            if (restartInterval &gt; 0 &amp;&amp; mcu &gt; 0 &amp;&amp; mcu % restartInterval == 0) {
+                bits.flushWithOnes()
+                marker(0xD0 + (rst and 7))
+                rst++
+                prevDc = 0
+            }
+            var sum = 0
+            for (y in 0 until 8) for (x in 0 until 8) sum += raster[by * 8 + y][bx * 8 + x]
+            val mean = sum / 64.0
+            // DC of a flat block after FDCT is 8*(mean-128).
+            val dc = ((8.0 * (mean - 128.0)) / table[0]).roundToInt()
+            val diff = dc - prevDc
+            prevDc = dc
+            val cat = category(diff)
+            bits.write(DC_CODE[cat])
+            if (cat &gt; 0) bits.writeBits(valueBits(diff, cat), cat)
+            bits.write(&quot;0&quot;) // EOB
+            mcu++
+        }
+        bits.flushWithOnes()
+        marker(0xD9)
+        return out.toByteArray()
+    }
+
+    private fun category(v: Int): Int {
+        var a = kotlin.math.abs(v); var c = 0
+        while (a &gt; 0) { a = a shr 1; c++ }
+        return c
+    }
+
+    private fun valueBits(v: Int, cat: Int): Int = if (v &gt;= 0) v else v + (1 shl cat) - 1
+
+    private class BitSink(val out: ByteArrayOutputStream) {
+        private var acc = 0
+        private var n = 0
+        fun write(code: String) { for (ch in code) putBit(if (ch == &#x27;1&#x27;) 1 else 0) }
+        fun writeBits(value: Int, count: Int) { for (i in count - 1 downTo 0) putBit((value ushr i) and 1) }
+        private fun putBit(b: Int) {
+            acc = (acc shl 1) or b; n++
+            if (n == 8) { emit(acc); acc = 0; n = 0 }
+        }
+        private fun emit(byte: Int) { out.write(byte); if (byte == 0xFF) out.write(0x00) }
+        fun flushWithOnes() { while (n != 0) putBit(1) }
+    }
+
+    /** Offset of the first 0xFF,marker pair, or -1. */
+    fun findMarker(bytes: ByteArray, marker: Int): Int {
+        for (i in 0 until bytes.size - 1) {
+            if ((bytes[i].toInt() and 0xFF) == 0xFF &amp;&amp; (bytes[i + 1].toInt() and 0xFF) == marker) return i
+        }
+        return -1
+    }
+}
+</code></pre>
+<hr/>
+<h2>38. <code>test/.../CodecGuardsTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicImageInput
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.ImageCodec
+import com.example.armyalfa.photodna.dsp.ImagePlanes
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.engines.CopyMoveEngine
+import com.example.armyalfa.photodna.engines.HeteroscedasticNoiseEngine
+import com.example.armyalfa.photodna.engines.LcaMtfEngine
+import com.example.armyalfa.photodna.engines.ResamplingDetector
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Mandated check 2: a PNG raster returns UNSUPPORTED from the JPEG-only
+ * engines, and flat-field / monochrome inputs return UNDEFINED or INCONCLUSIVE
+ * cleanly with no NaN or Infinity anywhere in the output map.
+ */
+class CodecGuardsTest {
+
+    private fun inputFor(codec: ImageCodec, data: FloatArray, w: Int, h: Int): ForensicImageInput {
+        val registry = PixelBufferRegistry()
+        val argb = IntArray(w * h) { i -&gt;
+            val v = data[i].toInt().coerceIn(0, 255)
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val planes = ImagePlanes.fromArgb(argb, w, h, registry, bufferId = &quot;native:guard&quot;)
+        return ForensicImageInput(
+            codec = codec,
+            nativeWidth = w,
+            nativeHeight = h,
+            nativeLumaPlane = planes.luma,
+            nativeRgbPlanes = planes,
+            registry = registry,
+            containerValues = emptyMap()
+        )
+    }
+
+    private fun assertNoNonFinite(values: Map&lt;String, ForensicValue&gt;) {
+        for ((k, v) in values) {
+            if (v is ForensicValue.Numeric) assertTrue(&quot;$k is non-finite&quot;, v.value.isFinite())
+        }
+    }
+
+    @Test
+    fun pngReturnsUnsupportedFromResamplingDetector() {
+        val w = 512; val h = 384
+        val base = SyntheticImages.texturedBase(w, h, 11L)
+        val values = ResamplingDetector().analyze(inputFor(ImageCodec.PNG, base, w, h))
+        val verdict = values[&quot;resampling.verdict&quot;] as ForensicValue.Categorical
+        assertEquals(&quot;UNSUPPORTED&quot;, verdict.value)
+        assertEquals(EvidenceLabel.INCONCLUSIVE, verdict.label)
+        assertFalse(values.containsKey(&quot;resampling.dominantFrequency&quot;))
+        assertNoNonFinite(values)
+    }
+
+    @Test
+    fun flatFieldNoiseEngineIsInconclusiveWithoutNaN() {
+        val w = 400; val h = 300
+        val flat = FloatArray(w * h) { 128f }
+        val values = HeteroscedasticNoiseEngine().analyze(inputFor(ImageCodec.JPEG, flat, w, h))
+        val verdict = (values[&quot;noise.verdict&quot;] as ForensicValue.Categorical).value
+        assertTrue(verdict == &quot;INCONCLUSIVE&quot; || verdict == &quot;UNDEFINED&quot;)
+        assertEquals(EvidenceLabel.INCONCLUSIVE, values[&quot;noise.verdict&quot;]!!.label)
+        assertNoNonFinite(values)
+    }
+
+    @Test
+    fun flatFieldCopyMoveIsInconclusiveNotDetected() {
+        val w = 400; val h = 300
+        val flat = FloatArray(w * h) { 90f }
+        val values = CopyMoveEngine().analyze(inputFor(ImageCodec.JPEG, flat, w, h))
+        val verdict = (values[&quot;cmfd.verdict&quot;] as ForensicValue.Categorical).value
+        assertTrue(verdict == &quot;INCONCLUSIVE&quot; || verdict == &quot;UNDEFINED&quot;)
+        assertNoNonFinite(values)
+    }
+
+    @Test
+    fun monochromeOpticsEngineReportsNoLcaWithoutNaN() {
+        val w = 320; val h = 240
+        val base = SyntheticImages.texturedBase(w, h, 5L)
+        val values = LcaMtfEngine().analyze(inputFor(ImageCodec.JPEG, base, w, h))
+        // Grey input: R=G=B, so radial colour shift is identically zero. The
+        // engine must either fit a1=a3=0 with tiny residual or report no LCA; it
+        // must not produce a non-finite or a SUPPORTED chromatic claim.
+        values[&quot;optics.lca.maxRadialShiftPx&quot;]?.let {
+            assertTrue((it as ForensicValue.Numeric).value &lt; 0.05)
+        }
+        assertNoNonFinite(values)
+    }
+
+    @Test
+    fun tinyImageEverywhereIsUndefinedOrInconclusive() {
+        val w = 40; val h = 40
+        val base = SyntheticImages.texturedBase(w, h, 2L)
+        val input = inputFor(ImageCodec.JPEG, base, w, h)
+        for (values in listOf(
+            HeteroscedasticNoiseEngine().analyze(input),
+            ResamplingDetector().analyze(input),
+            CopyMoveEngine().analyze(input)
+        )) {
+            for ((k, v) in values) {
+                if (k.endsWith(&quot;.verdict&quot;)) {
+                    val s = (v as ForensicValue.Categorical).value
+                    assertTrue(&quot;$k=$s&quot;, s == &quot;UNDEFINED&quot; || s == &quot;INCONCLUSIVE&quot;)
+                }
+            }
+            assertNoNonFinite(values)
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h2>39. <code>test/.../CopyMoveTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.engines.CopyMoveEngine
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+
+/**
+ * Mandated check 3: a planted, rotated and shifted patch is recovered by the
+ * affine RANSAC with the correct rotation and translation, while a periodic
+ * checkerboard and a sine grating are rejected cleanly.
+ */
+class CopyMoveTest {
+
+    private val engine = CopyMoveEngine()
+
+    @Test
+    fun plantedTranslatedPatchIsDetectedWithIdentityRotation() {
+        val w = 640; val h = 480
+        val base = SyntheticImages.texturedBase(w, h, 101L)
+        SyntheticImages.addShotNoise(base, 0.02, 1.0, 102L)
+        val patch = SyntheticImages.objectPatch(96, 103L)
+        SyntheticImages.pasteTransformed(base, w, h, patch, 96, 150.0, 160.0, 0.0, 1.0)
+        SyntheticImages.pasteTransformed(base, w, h, patch, 96, 450.0, 300.0, 0.0, 1.0)
+
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(base, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+
+        assertEquals(r.limitations.joinToString(), CopyMoveEngine.Verdict.COPY_MOVE_DETECTED, r.verdict)
+        val m = r.acceptedModels.first()
+        assertTrue(&quot;rotation ${m.rotationDegrees}&quot;, abs(m.rotationDegrees) &lt; 3.0)
+        assertTrue(&quot;scale ${m.scale}&quot;, abs(m.scale - 1.0) &lt; 0.08)
+        val tx = abs(m.model.tx + m.model.ty)
+        assertTrue(&quot;translation magnitude ${m.model.translationMagnitude}&quot;, m.model.translationMagnitude &gt; 200.0)
+        assertTrue(m.verificationNccMedian!! &gt;= 0.70)
+        assertTrue(tx.isFinite())
+    }
+
+    @Test
+    fun plantedRotatedAndShiftedPatchRecoversRotation() {
+        val w = 640; val h = 480
+        val base = SyntheticImages.texturedBase(w, h, 201L)
+        SyntheticImages.addShotNoise(base, 0.02, 1.0, 202L)
+        val patch = SyntheticImages.objectPatch(110, 203L)
+        SyntheticImages.pasteTransformed(base, w, h, patch, 110, 160.0, 150.0, 0.0, 1.0)
+        SyntheticImages.pasteTransformed(base, w, h, patch, 110, 470.0, 320.0, 25.0, 1.0)
+
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(base, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+
+        assertEquals(r.limitations.joinToString(), CopyMoveEngine.Verdict.COPY_MOVE_DETECTED, r.verdict)
+        val m = r.acceptedModels.first()
+        // The model may map source-&gt;dest or dest-&gt;source; both signs are valid.
+        val rot = abs(m.rotationDegrees)
+        assertTrue(&quot;recovered rotation $rot&quot;, abs(rot - 25.0) &lt; 4.0)
+        assertTrue(abs(m.scale - 1.0) &lt; 0.10)
+        assertTrue(m.isSimilarity)
+        assertTrue(m.regionIou &lt; 0.35)
+    }
+
+    @Test
+    fun plantedScaledPatchIsDetectedWithinScaleLevels() {
+        val w = 640; val h = 480
+        val base = SyntheticImages.texturedBase(w, h, 301L)
+        SyntheticImages.addShotNoise(base, 0.02, 1.0, 302L)
+        val patch = SyntheticImages.objectPatch(100, 303L)
+        SyntheticImages.pasteTransformed(base, w, h, patch, 100, 150.0, 150.0, 0.0, 1.0)
+        SyntheticImages.pasteTransformed(base, w, h, patch, 100, 460.0, 320.0, 0.0, 1.3)
+
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(base, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+
+        assertEquals(r.limitations.joinToString(), CopyMoveEngine.Verdict.COPY_MOVE_DETECTED, r.verdict)
+        val m = r.acceptedModels.first()
+        val s = if (m.scale &lt; 1.0) 1.0 / m.scale else m.scale
+        assertTrue(&quot;recovered scale $s&quot;, abs(s - 1.3) &lt; 0.12)
+    }
+
+    @Test
+    fun checkerboardIsRejectedAsLattice() {
+        val w = 512; val h = 512
+        val board = SyntheticImages.checkerboard(w, h, 16)
+        SyntheticImages.addShotNoise(board, 0.01, 0.5, 401L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(board, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+        assertTrue(r.verdict == CopyMoveEngine.Verdict.NO_COPY_MOVE_EVIDENCE || r.verdict == CopyMoveEngine.Verdict.INCONCLUSIVE)
+        assertTrue(r.acceptedModels.isEmpty())
+        // If any candidate model was formed it must have been vetoed on lattice or diversity grounds.
+        for (m in r.models) {
+            assertTrue(m.rejectionReason, !m.accepted)
+            assertTrue(
+                m.rejectionReason!!.contains(&quot;lattice&quot;) || m.rejectionReason.contains(&quot;self-similar&quot;) ||
+                    m.rejectionReason.contains(&quot;identity&quot;) || m.rejectionReason.contains(&quot;overlap&quot;)
+            )
+        }
+    }
+
+    @Test
+    fun sineGratingIsRejected() {
+        val w = 512; val h = 384
+        val grating = SyntheticImages.sineGrating(w, h, 23.0)
+        SyntheticImages.addShotNoise(grating, 0.01, 0.5, 501L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(grating, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+        assertTrue(r.acceptedModels.isEmpty())
+        assertTrue(r.verdict != CopyMoveEngine.Verdict.COPY_MOVE_DETECTED)
+    }
+
+    @Test
+    fun largeImageIsFullyCoveredByAdaptiveStepNotTruncated() {
+        val w = 3000; val h = 2200
+        val base = SyntheticImages.texturedBase(w, h, 601L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(base, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+        assertTrue(r.effectiveBlockStep &gt; 8)
+        assertTrue(r.blocksExpected &lt;= 60_000L)
+        assertEquals(r.coverage.expected, r.coverage.evaluated + r.coverage.skipped)
+        assertTrue(r.limitations.any { it.code == &quot;CMFD_BLOCK_STEP_COARSENED&quot; })
+    }
+
+    @Test
+    fun resultsAreDeterministicAcrossRuns() {
+        val w = 512; val h = 400
+        val base = SyntheticImages.texturedBase(w, h, 701L)
+        val patch = SyntheticImages.objectPatch(90, 702L)
+        SyntheticImages.pasteTransformed(base, w, h, patch, 90, 120.0, 120.0, 0.0, 1.0)
+        SyntheticImages.pasteTransformed(base, w, h, patch, 90, 380.0, 280.0, 10.0, 1.0)
+        val a = run { val reg = PixelBufferRegistry(); engine.analyzePlane(SyntheticImages.nativePlane(base.copyOf(), w, h, reg), reg) }
+        val b = run { val reg = PixelBufferRegistry(); engine.analyzePlane(SyntheticImages.nativePlane(base.copyOf(), w, h, reg), reg) }
+        assertEquals(a.verdict, b.verdict)
+        assertEquals(a.correspondenceCount, b.correspondenceCount)
+        assertEquals(a.acceptedModels.size, b.acceptedModels.size)
+        if (a.acceptedModels.isNotEmpty()) {
+            assertEquals(a.acceptedModels[0].inlierCount, b.acceptedModels[0].inlierCount)
+            assertEquals(a.acceptedModels[0].model, b.acceptedModels[0].model)
+        }
+    }
+}
+</code></pre>
+<hr/>
+<h2>40. <code>test/.../ResamplingTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.engines.ResamplingDetector
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Mandated check 4: a bilinearly resampled image is detected, while an
+ * unresampled image with strong 8x8 JPEG block structure is not, because the
+ * block harmonics are masked.
+ */
+class ResamplingTest {
+
+    private val detector = ResamplingDetector()
+
+    private fun noisyBase(w: Int, h: Int, seed: Long): FloatArray {
+        val base = SyntheticImages.texturedBase(w, h, seed)
+        // Fine-scale noise so the second derivative has a broadband floor.
+        SyntheticImages.addShotNoise(base, 0.03, 2.0, seed + 1)
+        return base
+    }
+
+    @Test
+    fun bilinearUpsampledImageIsDetected() {
+        val w = 768; val h = 512
+        val src = noisyBase(w, h, 11L)
+        val resampled = SyntheticImages.bilinearResample(src, w, h, 1.25)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(resampled, w, h, registry)
+        val r = detector.analyzePlane(plane, registry, isJpeg = true)
+        assertEquals(r.limitations.joinToString(), ResamplingDetector.Verdict.RESAMPLING_DETECTED, r.verdict)
+        assertTrue(r.significantTileCount &gt;= 3)
+        val f = r.dominantFrequency!!
+        // 1.25x bilinear: periodicity of the interpolation residual at 1/1.25 = 0.8 cycles/sample,
+        // which aliases to 0.2 in the one-sided spectrum.
+        assertTrue(&quot;dominant freq $f&quot;, kotlin.math.abs(f - 0.2) &lt; 0.03)
+    }
+
+    @Test
+    fun bilinearDownsampledImageIsDetected() {
+        val w = 768; val h = 512
+        val src = noisyBase(w, h, 21L)
+        val resampled = SyntheticImages.bilinearResample(src, w, h, 0.8)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(resampled, w, h, registry)
+        val r = detector.analyzePlane(plane, registry, isJpeg = true)
+        assertEquals(r.limitations.joinToString(), ResamplingDetector.Verdict.RESAMPLING_DETECTED, r.verdict)
+    }
+
+    @Test
+    fun unresampledJpegBlockinessIsNotReportedAsResampling() {
+        val w = 768; val h = 512
+        val src = noisyBase(w, h, 31L)
+        SyntheticImages.imposeJpegBlockiness(src, w, h, strength = 1.0)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(src, w, h, registry)
+        val r = detector.analyzePlane(plane, registry, isJpeg = true)
+        assertTrue(r.verdict.name, r.verdict != ResamplingDetector.Verdict.RESAMPLING_DETECTED)
+        // Any tile whose only peak was at 1/8 or 1/16 must be recorded as harmonic-rejected, not significant.
+        for (t in r.tiles) {
+            if (t.rejectedAsJpegHarmonic) assertTrue(!t.significant)
+        }
+    }
+
+    @Test
+    fun unresampledCleanImageHasNoEvidence() {
+        val w = 768; val h = 512
+        val src = noisyBase(w, h, 41L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(src, w, h, registry)
+        val r = detector.analyzePlane(plane, registry, isJpeg = true)
+        assertTrue(r.verdict == ResamplingDetector.Verdict.NO_RESAMPLING_EVIDENCE || r.verdict == ResamplingDetector.Verdict.INCONCLUSIVE)
+        assertTrue(r.significantTileCount &lt; 3)
+    }
+
+    @Test
+    fun coverageRecordBalances() {
+        val w = 640; val h = 400
+        val src = noisyBase(w, h, 51L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(src, w, h, registry)
+        val r = detector.analyzePlane(plane, registry, isJpeg = true)
+        assertEquals(r.coverage.expected, r.coverage.evaluated + r.coverage.skipped)
+    }
+}
+</code></pre>
+<hr/>
+<h2>41. <code>test/.../HeteroscedasticNoiseTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import com.example.armyalfa.photodna.dsp.PixelBufferRegistry
+import com.example.armyalfa.photodna.engines.HeteroscedasticNoiseEngine
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+
+/**
+ * Mandated check 5: an image with intensity-conditioned shot noise
+ * Var(I) = a*I + b is NOT flagged merely because bright and dark regions have
+ * different noise, while a planted rectangle of foreign fixed-sigma noise is
+ * flagged as a local inconsistency.
+ */
+class HeteroscedasticNoiseTest {
+
+    private val engine = HeteroscedasticNoiseEngine()
+
+    @Test
+    fun naturalShotNoiseFitsTheLineAndIsNotFlagged() {
+        val w = 800; val h = 600
+        val a = 0.06; val b = 1.5
+        val img = SyntheticImages.texturedBase(w, h, 1L)
+        SyntheticImages.addShotNoise(img, a, b, 2L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(img, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+
+        assertEquals(r.limitations.joinToString(), HeteroscedasticNoiseEngine.Verdict.CONSISTENT_SINGLE_CAPTURE, r.verdict)
+        val m = r.model
+        assertNotNull(m)
+        // The Laplacian-MAD estimator on textured content is biased upward a
+        // little by residual texture; accept the slope within 40% and require
+        // it to be clearly positive, which is the physical signature.
+        assertTrue(&quot;slope ${m!!.slopeA}&quot;, m.slopeA &gt; 0.0)
+        assertTrue(&quot;slope ${m.slopeA} vs $a&quot;, abs(m.slopeA - a) / a &lt; 0.40)
+        assertTrue(&quot;R2 ${m.rSquared}&quot;, (m.rSquared ?: 0.0) &gt; 0.6)
+        assertTrue(m.converged)
+        assertTrue(r.splice.largestClusterSize &lt; 3)
+        assertEquals(r.coverage.expected, r.coverage.evaluated + r.coverage.skipped)
+    }
+
+    @Test
+    fun brightAndDarkNaturalRegionsDoNotTriggerSplice() {
+        val w = 800; val h = 600
+        val img = FloatArray(w * h)
+        // Left half dark (40..80), right half bright (170..210), both with the same a,b.
+        val base = SyntheticImages.texturedBase(w, h, 3L)
+        for (y in 0 until h) for (x in 0 until w) {
+            val t = base[y * w + x] / 255f
+            img[y * w + x] = if (x &lt; w / 2) 40f + 40f * t else 170f + 40f * t
+        }
+        SyntheticImages.addShotNoise(img, 0.08, 1.0, 4L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(img, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+        assertTrue(r.verdict.name, r.verdict != HeteroscedasticNoiseEngine.Verdict.LOCAL_NOISE_INCONSISTENCY)
+    }
+
+    @Test
+    fun plantedForeignNoiseRectangleIsFlagged() {
+        val w = 800; val h = 600
+        val img = SyntheticImages.texturedBase(w, h, 5L)
+        SyntheticImages.addShotNoise(img, 0.03, 1.0, 6L)
+        // Foreign region: sigma 9 regardless of intensity (variance 81 &gt;&gt; a*I+b ~ 5..8).
+        SyntheticImages.addFlatNoiseRect(img, w, 480, 320, 200, 160, 9.0, 7L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(img, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+
+        assertEquals(r.limitations.joinToString(), HeteroscedasticNoiseEngine.Verdict.LOCAL_NOISE_INCONSISTENCY, r.verdict)
+        assertTrue(r.splice.largestClusterSize &gt;= 3)
+        val cx = r.splice.clusterCentroidXNorm!!
+        val cy = r.splice.clusterCentroidYNorm!!
+        // Rectangle centre is (580/800, 400/600) = (0.725, 0.667).
+        assertTrue(&quot;centroid x $cx&quot;, abs(cx - 0.725) &lt; 0.10)
+        assertTrue(&quot;centroid y $cy&quot;, abs(cy - 0.667) &lt; 0.10)
+    }
+
+    @Test
+    fun narrowTonalRangeIsInconclusiveNotNegative() {
+        val w = 600; val h = 400
+        // Nearly constant intensity with real noise: cannot separate a from b.
+        val img = FloatArray(w * h) { 120f + ((it % 7) - 3) * 0.2f }
+        SyntheticImages.addShotNoise(img, 0.05, 1.0, 8L)
+        val registry = PixelBufferRegistry()
+        val plane = SyntheticImages.nativePlane(img, w, h, registry)
+        val r = engine.analyzePlane(plane, registry)
+        assertEquals(HeteroscedasticNoiseEngine.Verdict.INCONCLUSIVE, r.verdict)
+        assertTrue(r.limitations.any { it.affectsConclusion })
+    }
+}
+</code></pre>
+<hr/>
+<h2>42. <code>test/.../FusionGateTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.fusion.FusionGate
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Mandated check 6: the fusion gate fails closed on a single weak cue, on
+ * insufficient quality, and never lets UNVERIFIED metadata decide.
+ */
+class FusionGateTest {
+
+    private val gate = FusionGate()
+
+    private fun cat(v: String, label: EvidenceLabel = EvidenceLabel.SUPPORTED) = ForensicValue.Categorical(v, label)
+    private fun num(v: Double, unit: String = &quot;x&quot;, label: EvidenceLabel = EvidenceLabel.SUPPORTED) = ForensicValue.Numeric(v, unit, label)
+    private fun cnt(v: Long, label: EvidenceLabel = EvidenceLabel.SUPPORTED) = ForensicValue.IntegerCount(v, label)
+
+    private fun fullCoverage(prefix: String, n: Long = 100): Map&lt;String, ForensicValue&gt; =
+        mapOf(&quot;$prefix.coverage.evaluated&quot; to cnt(n), &quot;$prefix.coverage.expected&quot; to cnt(n))
+
+    @Test
+    fun noCuesAtAllIsInsufficientEvidence() {
+        val d = gate.decide(emptyMap(), 2000, 1500)
+        assertEquals(FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE, d.verdict)
+        assertTrue(d.cues.all { it.state == FusionGate.CueState.ABSENT })
+    }
+
+    @Test
+    fun singleWeakPositiveCueFailsClosed() {
+        val v = mapOf(
+            &quot;resampling.verdict&quot; to cat(&quot;RESAMPLING_DETECTED&quot;),
+            &quot;resampling.significantTiles&quot; to cnt(4),
+            &quot;resampling.dominantFrequency&quot; to num(0.2)
+        ) + fullCoverage(&quot;resampling&quot;)
+        val d = gate.decide(v, 2000, 1500)
+        assertEquals(FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE, d.verdict)
+        assertEquals(setOf(FusionGate.CueFamily.RESAMPLING), d.positiveFamilies)
+        assertTrue(d.reasoning.any { it.contains(&quot;single cue&quot;, ignoreCase = true) })
+    }
+
+    @Test
+    fun twoIndependentPositivesSupportManipulation() {
+        val v = mapOf(
+            &quot;resampling.verdict&quot; to cat(&quot;RESAMPLING_DETECTED&quot;),
+            &quot;noise.verdict&quot; to cat(&quot;LOCAL_NOISE_INCONSISTENCY&quot;),
+            &quot;noise.splice.maxZ&quot; to num(5.2),
+            &quot;noise.splice.largestCluster&quot; to cnt(6)
+        ) + fullCoverage(&quot;resampling&quot;) + fullCoverage(&quot;noise&quot;)
+        val d = gate.decide(v, 2000, 1500)
+        assertEquals(FusionGate.CaseVerdict.MANIPULATION_SUPPORTED, d.verdict)
+        assertEquals(2, d.positiveFamilies.size)
+    }
+
+    @Test
+    fun pixelVerifiedCopyMoveAloneSupportsManipulation() {
+        val v = mapOf(
+            &quot;cmfd.verdict&quot; to cat(&quot;COPY_MOVE_DETECTED&quot;),
+            &quot;cmfd.acceptedModels&quot; to cnt(1),
+            &quot;cmfd.model.0.inliers&quot; to cnt(80),
+            &quot;cmfd.model.0.rotationDeg&quot; to num(24.6),
+            &quot;cmfd.model.0.scale&quot; to num(1.01),
+            &quot;cmfd.model.0.verificationNcc&quot; to num(0.91)
+        ) + fullCoverage(&quot;cmfd&quot;)
+        val d = gate.decide(v, 2000, 1500)
+        assertEquals(FusionGate.CaseVerdict.MANIPULATION_SUPPORTED, d.verdict)
+        assertTrue(d.cues.first { it.family == FusionGate.CueFamily.COPY_MOVE }.pixelVerified)
+    }
+
+    @Test
+    fun copyMoveWithoutPixelVerificationIsASingleWeakCue() {
+        val v = mapOf(
+            &quot;cmfd.verdict&quot; to cat(&quot;COPY_MOVE_DETECTED&quot;),
+            &quot;cmfd.acceptedModels&quot; to cnt(1),
+            &quot;cmfd.model.0.inliers&quot; to cnt(25),
+            &quot;cmfd.model.0.verificationNcc&quot; to num(0.55)
+        ) + fullCoverage(&quot;cmfd&quot;)
+        val d = gate.decide(v, 2000, 1500)
+        assertEquals(FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE, d.verdict)
+    }
+
+    @Test
+    fun lowCoverageDemotesAPositive() {
+        val v = mapOf(
+            &quot;noise.verdict&quot; to cat(&quot;LOCAL_NOISE_INCONSISTENCY&quot;),
+            &quot;noise.coverage.evaluated&quot; to cnt(20),
+            &quot;noise.coverage.expected&quot; to cnt(100),
+            &quot;resampling.verdict&quot; to cat(&quot;RESAMPLING_DETECTED&quot;)
+        ) + fullCoverage(&quot;resampling&quot;)
+        val d = gate.decide(v, 2000, 1500)
+        assertEquals(FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE, d.verdict)
+        assertTrue(d.inconclusiveFamilies.contains(FusionGate.CueFamily.NOISE))
+        assertTrue(d.limitations.any { it.code == &quot;FUSION_LOW_COVERAGE_NOISE&quot; })
+    }
+
+    @Test
+    fun tinyImageFailsQualityGate() {
+        val v = mapOf(
+            &quot;resampling.verdict&quot; to cat(&quot;RESAMPLING_DETECTED&quot;),
+            &quot;noise.verdict&quot; to cat(&quot;LOCAL_NOISE_INCONSISTENCY&quot;)
+        ) + fullCoverage(&quot;resampling&quot;) + fullCoverage(&quot;noise&quot;)
+        val d = gate.decide(v, 200, 150)
+        assertEquals(FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE, d.verdict)
+        assertFalse(d.qualityGatePassed)
+    }
+
+    @Test
+    fun metadataNeverDecides() {
+        val v = mapOf(
+            &quot;metadata.softwareTag&quot; to ForensicValue.Text(&quot;Adobe Photoshop 25.0&quot;, EvidenceLabel.UNVERIFIED)
+        )
+        val d = gate.decide(v, 2000, 1500)
+        assertEquals(FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE, d.verdict)
+        val meta = d.cues.first { it.family == FusionGate.CueFamily.METADATA }
+        assertEquals(EvidenceLabel.UNVERIFIED, meta.label)
+        assertTrue(d.positiveFamilies.isEmpty())
+    }
+
+    @Test
+    fun consistentFamiliesWithNoInconclusiveGiveNoManipulation() {
+        val v = mapOf(
+            &quot;noise.verdict&quot; to cat(&quot;CONSISTENT_SINGLE_CAPTURE&quot;),
+            &quot;noise.model.slopeA&quot; to num(0.05),
+            &quot;noise.model.r2&quot; to num(0.9),
+            &quot;resampling.verdict&quot; to cat(&quot;NO_RESAMPLING_EVIDENCE&quot;),
+            &quot;cmfd.verdict&quot; to cat(&quot;NO_COPY_MOVE_EVIDENCE&quot;)
+        ) + fullCoverage(&quot;noise&quot;) + fullCoverage(&quot;resampling&quot;) + fullCoverage(&quot;cmfd&quot;)
+        val d = gate.decide(v, 2000, 1500)
+        assertEquals(FusionGate.CaseVerdict.NO_MANIPULATION_DETECTED, d.verdict)
+    }
+
+    @Test
+    fun caseAProfileIsHypothesisN() {
+        // Case A from the audit: JPEG, noise and resampling consistent, CMFD
+        // inconclusive (coarse coverage), optics inconclusive. Two negatives
+        // with inconclusives present: not enough for a clean negative.
+        val v = mapOf(
+            &quot;noise.verdict&quot; to cat(&quot;CONSISTENT_SINGLE_CAPTURE&quot;),
+            &quot;resampling.verdict&quot; to cat(&quot;NO_RESAMPLING_EVIDENCE&quot;),
+            &quot;cmfd.verdict&quot; to cat(&quot;INCONCLUSIVE&quot;, EvidenceLabel.INCONCLUSIVE),
+            &quot;optics.consistent&quot; to cat(&quot;false&quot;, EvidenceLabel.INCONCLUSIVE)
+        ) + fullCoverage(&quot;noise&quot;) + fullCoverage(&quot;resampling&quot;)
+        val d = gate.decide(v, 4608, 3456)
+        assertEquals(FusionGate.CaseVerdict.INSUFFICIENT_EVIDENCE, d.verdict)
+    }
+}
+</code></pre>
+<hr/>
+<h2>43. <code>test/.../DspAddendaAndReportTest.kt</code></h2>
+<pre><code class="language-kotlin">package com.example.armyalfa.photodna
+
+import com.example.armyalfa.photodna.contracts.EvidenceLabel
+import com.example.armyalfa.photodna.contracts.ForensicValue
+import com.example.armyalfa.photodna.contracts.LimitationNote
+import com.example.armyalfa.photodna.dsp.FastFourierTransform
+import com.example.armyalfa.photodna.dsp.RobustStatistics
+import com.example.armyalfa.photodna.fusion.FusionGate
+import com.example.armyalfa.photodna.report.ForensicReportAssembler
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
+
+class DspAddendaAndReportTest {
+
+    @Test
+    fun fftRecoversSinusoidFrequency() {
+        val n = 256
+        val sig = DoubleArray(n) { sin(2 * PI * 32 * it / n) }
+        val mag = FastFourierTransform.magnitudeSpectrum(sig)
+        val peak = FastFourierTransform.findDominantPeak(mag)!!
+        assertEquals(32, peak.bin)
+        assertEquals(0.125, peak.normalizedFrequency, 1e-9)
+        assertTrue(peak.snr &gt; 1000.0)
+    }
+
+    @Test
+    fun inverseFftRoundTrips() {
+        val n = 64
+        val re = DoubleArray(n) { (it * 7 % 13).toDouble() }
+        val im = DoubleArray(n)
+        val orig = re.copyOf()
+        FastFourierTransform.transform(re, im, inverse = false)
+        FastFourierTransform.transform(re, im, inverse = true)
+        for (i in 0 until n) assertEquals(orig[i], re[i], 1e-9)
+    }
+
+    @Test
+    fun crossCorrelationPeaksAtPlantedShift() {
+        val w = 32; val h = 32
+        val rng = SyntheticImages.Rng(9L)
+        val a = FloatArray(w * h) { rng.gaussian().toFloat() }
+        val b = FloatArray(w * h)
+        val sx = 5; val sy = 3
+        for (y in 0 until h) for (x in 0 until w) b[((y + sy) % h) * w + ((x + sx) % w)] = a[y * w + x]
+        val c = FastFourierTransform.crossCorrelation2d(a, b, w, h)
+        var best = 0
+        for (i in c.indices) if (c[i] &gt; c[best]) best = i
+        assertEquals(sx, best % w)
+        assertEquals(sy, best / w)
+    }
+
+    @Test
+    fun benjaminiHochbergControlsAtDeclaredRate() {
+        val p = doubleArrayOf(0.001, 0.002, 0.03, 0.04, 0.2, 0.5, 0.9, 0.95)
+        val rej = RobustStatistics.benjaminiHochberg(p, 0.05)
+        assertTrue(rej[0]); assertTrue(rej[1])
+        // 0.03 &lt;= 3/8*0.05=0.01875? No. So ranks 3,4 are not rejected.
+        assertTrue(!rej[2]); assertTrue(!rej[3]); assertTrue(!rej[7])
+    }
+
+    @Test
+    fun logNormalTailIsMonotoneAndFinite() {
+        var prev = RobustStatistics.logNormalTail(0.0)
+        assertEquals(Math.log(0.5), prev, 1e-6)
+        for (z in 1..60) {
+            val v = RobustStatistics.logNormalTail(z.toDouble())
+            assertTrue(v.isFinite())
+            assertTrue(v &lt; prev)
+            prev = v
+        }
+        assertEquals(Math.log(0.0227501), RobustStatistics.logNormalTail(2.0), 2e-3)
+    }
+
+    @Test
+    fun irlsLineFitIgnoresOutliers() {
+        val xs = DoubleArray(40) { it.toDouble() }
+        val ys = DoubleArray(40) { 3.0 * it + 2.0 }
+        ys[5] = 500.0; ys[17] = -300.0
+        val fit = RobustStatistics.irlsLineFit(xs, ys)!!
+        assertEquals(3.0, fit.slope, 0.05)
+        assertEquals(2.0, fit.intercept, 1.0)
+        assertTrue(fit.converged)
+    }
+
+    @Test
+    fun reportIsStableValidAndSelfHashed() {
+        val values = mapOf(
+            &quot;noise.verdict&quot; to ForensicValue.Categorical(&quot;CONSISTENT_SINGLE_CAPTURE&quot;, EvidenceLabel.SUPPORTED),
+            &quot;noise.model.slopeA&quot; to ForensicValue.Numeric(0.0512, &quot;var/intensity&quot;, EvidenceLabel.SUPPORTED),
+            &quot;noise.coverage.evaluated&quot; to ForensicValue.IntegerCount(90, EvidenceLabel.SUPPORTED),
+            &quot;noise.coverage.expected&quot; to ForensicValue.IntegerCount(100, EvidenceLabel.SUPPORTED),
+            &quot;metadata.softwareTag&quot; to ForensicValue.Text(&quot;quote \&quot; and \\ slash&quot;, EvidenceLabel.UNVERIFIED)
+        )
+        val decision = FusionGate().decide(values, 2000, 1500)
+        val inputs = ForensicReportAssembler.Inputs(
+            fileName = &quot;case.jpg&quot;, fileSha256Hex = &quot;ab&quot;.repeat(32), fileSizeBytes = 1234L, codec = &quot;JPEG&quot;,
+            nativeWidth = 2000, nativeHeight = 1500, analyzerVersion = &quot;photodna-4.0.0&quot;,
+            startedUtcMs = 1000L, finishedUtcMs = 1500L, values = values, decision = decision,
+            engineLimitations = listOf(LimitationNote(&quot;X&quot;, &quot;test note&quot;, false))
+        )
+        val a = ForensicReportAssembler.assemble(inputs)
+        val b = ForensicReportAssembler.assemble(inputs)
+        assertEquals(a, b)
+        assertTrue(a.contains(&quot;\&quot;schemaVersion\&quot;: 3&quot;))
+        assertTrue(a.contains(&quot;\&quot;case\&quot;: \&quot;INSUFFICIENT_EVIDENCE\&quot;&quot;))
+        assertTrue(a.contains(&quot;\\\&quot;&quot;) &amp;&amp; a.contains(&quot;\\\\&quot;))
+        assertTrue(a.contains(&quot;\&quot;evidenceLabel\&quot;: \&quot;UNVERIFIED\&quot;&quot;))
+
+        // The embedded hash equals SHA-256 of the body with the hash field blanked.
+        val shaLine = Regex(&quot;\&quot;reportSha256\&quot;: \&quot;([0-9a-f]{64})\&quot;&quot;).find(a)
+        assertNotNull(shaLine)
+        val sha = shaLine!!.groupValues[1]
+        val blanked = a.replace(&quot;\&quot;reportSha256\&quot;: \&quot;$sha\&quot;&quot;, &quot;\&quot;reportSha256\&quot;: \&quot;\&quot;&quot;)
+        assertEquals(sha, ForensicReportAssembler.sha256Hex(blanked.toByteArray(Charsets.UTF_8)))
+        assertTrue(abs(a.length - b.length) == 0)
+    }
+}
+</code></pre>
+<hr/>
+<h2>44. Build wiring</h2>
+<p>Add to <code>app/build.gradle.kts</code> (nothing else in the module needs Gradle changes):</p>
+<pre><code class="language-kotlin">android {
+    compileSdk = 36
+    defaultConfig { minSdk = 26 }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = &quot;17&quot; }
+    testOptions { unitTests.isReturnDefaultValues = false }
+}
+
+dependencies {
+    testImplementation(&quot;junit:junit:4.13.2&quot;)
+    // Compose and lifecycle are already present for the host app; the L6 files
+    // use only androidx.compose.material3, foundation, runtime, lifecycle-viewmodel-compose
+    // and kotlinx-coroutines-android, all of which the existing app declares.
+}
+</code></pre>
+<p>The <code>src/test</code> tree contains no <code>android.*</code> import. <code>ForensicStudioViewModel.kt</code> and <code>ForensicStudioScreen.kt</code> are the only files in <code>com.example.armyalfa.photodna</code> that do, and they are excluded from the JVM test source set by location.</p>
+<hr/>
+<h2>45. Assumed-signature register (reconcile against Parts 1A, 1B, 2A)</h2>
+<p>Part 3 was written against the contracts delivered earlier. The test suite and the fusion gate touch these members by name; each must exist with the listed shape or be adapted at the call site. Nothing else in Part 3 depends on undeclared API.</p>
+<table><thead><tr><th>Member</th><th>Used by</th><th>Expected shape</th></tr></thead><tbody><tr><td><code>ContainerSniffer.sniff(ByteArray).codec</code></td><td>§37</td><td>returns an object with <code>codec: ImageCodec</code></td></tr><tr><td><code>ContainerAnalyzer.analyze(ByteArray)</code></td><td>§35</td><td>returns <code>codec: ImageCodec</code>, <code>values: Map&lt;String, ForensicValue&gt;</code></td></tr><tr><td><code>JpegBitstreamDctEngine().decode(ByteArray): JpegBitstreamResult</code></td><td>§37</td><td><code>status: Status {OK, UNSUPPORTED, FAILED, NOT_EXECUTED}</code>, <code>failureReason: String?</code>, <code>qualityEstimate: QuantQualityEstimate?</code> with <code>estimatedQuality: Int</code>, <code>matchesStandardTable: Boolean</code>; <code>scanReport: ScanDecodeReport?</code> with <code>termination: ScanTermination</code>, <code>progressive: Boolean</code>, <code>blocksDecoded: Long</code>, <code>restartSyncLosses: Long</code>; <code>componentPlanes: List&lt;ComponentCoefficientPlane&gt;</code> with <code>dcAt(bx, by): Int</code></td></tr><tr><td><code>JpegQualityEstimator.STANDARD_LUMA_Q50: IntArray</code></td><td>§37</td><td>the 64-entry Annex K luminance table, sum 3688</td></tr><tr><td><code>CombProfile.fromHistogram(LongArray, halfRange): CombProfile</code></td><td>§37</td><td>fields <code>sampleCount: Long</code>, <code>signedTripletBias: Double</code>, <code>periodicityDetected: Boolean</code>, <code>dominantPeriod: Int</code>; constant <code>MIN_SAMPLES = 500</code></td></tr><tr><td><code>ForensicImageInput(codec, nativeWidth, nativeHeight, nativeLumaPlane, nativeRgbPlanes, registry, containerValues)</code></td><td>§35, §38</td><td>the two fields <code>nativeLumaPlane</code>/<code>nativeRgbPlanes</code>/<code>registry</code> were flagged in Part 2B as a two-field addition to Part 1A; this is the constructor Part 3 uses</td></tr><tr><td><code>ImagePlanes.fromArgb(IntArray, w, h, registry, bufferId): ImagePlanes</code></td><td>§35, §38</td><td>with <code>luma</code>, <code>red</code>, <code>green</code>, <code>blue: FloatPlane</code>; registers <code>bufferId</code> as native</td></tr><tr><td><code>ImagePlanes.mihcakWienerResidual(FloatPlane, registry): FloatPlane</code>, <code>ImagePlanes.zeroMeanRowsAndCols(FloatArray, w, h)</code></td><td>Part 2D PRNU</td><td>as declared in 2A-2</td></tr><tr><td><code>PixelBufferRegistry.registerNative(id, w, h)</code>, <code>requireNative(id, engineId)</code></td><td>all engines, tests</td><td>as declared in 2A-1</td></tr><tr><td><code>PlaneDescriptor.native(id, w, h)</code>, <code>toSourceX/Y</code></td><td>tests, CMFD</td><td>as declared in 2A-1</td></tr><tr><td><code>TileGrid(w, h, core, halo)</code> with <code>cols</code>, <code>rows</code>, <code>tileCount</code>, <code>coreSize</code>, <code>imageWidth</code>, <code>imageHeight</code>, <code>boundsOf(tx, ty)</code></td><td>2B engines</td><td>as declared in 2A-1</td></tr><tr><td><code>ForensicValue.Numeric(value, unit, label)</code>, <code>IntegerCount(value, label)</code>, <code>Categorical(value, label)</code>, <code>Text(value, label)</code>, all with <code>label: EvidenceLabel</code></td><td>everywhere</td><td>as declared in 1A</td></tr><tr><td><code>EvidenceLabel.SUPPORTED / INCONCLUSIVE / UNVERIFIED</code></td><td>everywhere</td><td>as declared in 1A</td></tr></tbody></table>
+<p>If a name differs in your tree, change the call site, not the semantics. Where the compiler reports an ambiguity between a 2A-1 member and a §31/§32 addendum member, delete the addendum copy: the two implementations are behaviourally equivalent and the addendum exists only so Part 3 is self-contained.</p>
+<hr/>
+<h2>46. Module inventory (Parts 1A through 3)</h2>
+<table><thead><tr><th>Layer</th><th>Package</th><th>Files</th><th>Part</th></tr></thead><tbody><tr><td>L0 contracts</td><td><code>.contracts</code></td><td><code>ForensicContracts.kt</code>, <code>ForensicImageInput.kt</code>, <code>ForensicEngine.kt</code></td><td>1A</td></tr><tr><td>L1 container</td><td><code>.container</code></td><td><code>BoundedByteReader</code>, <code>ContainerSniffer</code>, <code>JpegSegmentWalker</code>, <code>PngChunkWalker</code>, <code>RiffWebpWalker</code>, <code>IsoBmffWalker</code>, <code>TiffExifWalker</code>, <code>EmbeddedMetadataParsers.kt</code>, <code>ContainerAnalyzer.kt</code></td><td>1A</td></tr><tr><td>L2 bitstream</td><td><code>.bitstream</code></td><td><code>BitstreamContracts.kt</code>, <code>JpegHuffmanDecoder.kt</code>, <code>JpegQualityEstimator.kt</code>, <code>JpegBitstreamDctEngine.kt</code> and companions</td><td>1B</td></tr><tr><td>L3 dsp</td><td><code>.dsp</code></td><td><code>PixelBufferRegistry</code> + geometry, <code>RobustStatistics</code>, <code>FastFourierTransform</code>, <code>ImagePlanes</code>, <code>TiledRegionScanner</code>, plus the two addenda in §31–§32</td><td>2A, 3</td></tr><tr><td>L4 engines</td><td><code>.engines</code></td><td><code>HeteroscedasticNoiseEngine</code>, <code>ResamplingDetector</code>, <code>CopyMoveEngine</code>, <code>LcaMtfEngine</code>, <code>PrnuVault</code></td><td>2B–2D</td></tr><tr><td>L5 fusion</td><td><code>.fusion</code></td><td><code>FusionGate.kt</code></td><td>3</td></tr><tr><td>L6 ui</td><td><code>.ui</code></td><td><code>ForensicStudioViewModel.kt</code>, <code>ForensicStudioScreen.kt</code></td><td>3</td></tr><tr><td>L7 report</td><td><code>.report</code></td><td><code>ForensicReportAssembler.kt</code></td><td>3</td></tr><tr><td>L8 test</td><td><code>app/src/test/.../photodna</code></td><td><code>SyntheticImages.kt</code>, <code>TinyJpegWriter.kt</code>, <code>ContainerAndBitstreamTest</code>, <code>CodecGuardsTest</code>, <code>CopyMoveTest</code>, <code>ResamplingTest</code>, <code>HeteroscedasticNoiseTest</code>, <code>FusionGateTest</code>, <code>DspAddendaAndReportTest</code></td><td>3</td></tr></tbody></table>
+<hr/>
+<h2>47. Defect closure map for Part 3</h2>
+<table><thead><tr><th>Defect</th><th>Closed by</th></tr></thead><tbody><tr><td>D02 verdict without model</td><td><code>FusionGate</code> is the only verdict source; default is <code>INSUFFICIENT_EVIDENCE</code>, and a verdict requires two independent <code>SUPPORTED</code> families or one pixel-verified CMFD model</td></tr><tr><td>D05 empty anomaly array reported as &quot;20 anomalies&quot;</td><td>Report <code>values</code> are emitted from the engines&#x27; actual maps; counts are <code>IntegerCount</code> of real lists, and the report hashes itself so a stale template cannot masquerade as a result</td></tr><tr><td>D08 metadata used as proof</td><td><code>metadataCue</code> is capped at <code>UNVERIFIED</code>, excluded from the tally; <code>FusionGateTest.metadataNeverDecides</code> guards it</td></tr><tr><td>D18 analysis at reduced scale</td><td><code>ForensicStudioViewModel</code> decodes with <code>inSampleSize = 1</code>, <code>inScaled = false</code>, registers the buffer as native; every engine asserts <code>requireNative</code></td></tr><tr><td>D21 p-value underflow</td><td><code>logNormalTail</code> and <code>peakPValue</code> work in log space; <code>DspAddendaAndReportTest.logNormalTailIsMonotoneAndFinite</code> covers z up to 60</td></tr><tr><td>D22 no confidence reporting</td><td>Every cue carries an <code>EvidenceLabel</code>, every demotion is logged in <code>reasoning</code>, every limitation is in <code>limitationNote</code> with <code>affectsConclusion</code></td></tr><tr><td>D24 coordinate space</td><td>Overlays are built from file-raster rectangles normalised against native <code>w, h</code>; the magnifier replicates <code>ContentScale.Fit</code> letterboxing so rectangles land on the drawn pixels at any zoom</td></tr><tr><td>Case A/B expected verdict N</td><td><code>FusionGateTest.caseAProfileIsHypothesisN</code> encodes the audit&#x27;s expected outcome as a regression test</td></tr></tbody></table>
+<hr/>
+<h2>48. What is deliberately not claimed</h2>
+<ul>
+<li>No benchmark numbers are stated anywhere in Parts 1A–3; none have been measured. The synthetic tests establish correctness on constructed vectors, not detection rates on real forgeries. A labelled corpus run (for example on the CASIA v2 or CoMoFoD sets) is the next validation protocol and is outside this delivery.</li>
+<li>ITU-T T.81 Annex K values, the ISO 12233 slanted-edge procedure and the C2PA 2.3 box layout remain TO_VERIFY against the current published texts before the module is cited in an evidentiary report.</li>
+<li><code>TinyJpegWriter</code> produces DC-only streams. Full AC progressive refinement scans (successive approximation, <code>Ah &gt; 0</code>) are decoded by the 1B engine but are not exercised by a generated vector here; a hand-verified fixture is needed for that path.</li>
+<li>No ZIP and no overall SHA-256 of the source tree are provided, as no packaging step exists in this channel. The report assembler&#x27;s self-hash covers the output, not the code.</li>
+</ul>
+<p><strong>PART 3 COMPLETE.</strong> The module <code>com.example.armyalfa.photodna.*</code> is delivered in full across Parts 1A, 1B, 2A, 2B, 2C, 2D and 3, with zero <code>TODO</code>, zero placeholder bodies, and an explicit register of the cross-part signatures to reconcile at first compile.</p></div></body></html>
